@@ -118,27 +118,28 @@
 // The nominal hashrate gives no target: "invalid-nominal-hashrate"
 #define SV2_FFI_ERR_CH_NOMINAL_HASHRATE -21
 
-// More rollable bytes asked for than the allocator leaves:
+// More rollable bytes asked for than the allocator leaves, or an
+// extranonce prefix + rollable size above 32 bytes:
 // "min-extranonce-size-too-large"
 #define SV2_FFI_ERR_CH_EXTRANONCE_SIZE -22
 
 // The allocator has no prefix left: "channel-capacity-exhausted"
 #define SV2_FFI_ERR_CH_CAPACITY -23
 
-// No job with that id: no future one to activate, or none the channel
-// takes shares on for its target
+// No job with that id (or no active job yet): no future one to activate,
+// or none the channel takes shares on for its target
 #define SV2_FFI_ERR_CH_JOB_ID -24
 
-// A non-future job before the channel has a chain tip
+// The channel has no chain tip yet (for example before SetNewPrevHash)
 #define SV2_FFI_ERR_CH_CHAIN_TIP -25
 
-// The job's bytes do not form a coinbase around the extranonce slot
+// The job's bytes do not form a valid coinbase
 #define SV2_FFI_ERR_CH_COINBASE -26
 
-// A zero target, or one above the channel's `max_target`
+// A zero target, or (on a server channel) one above `max_target`
 #define SV2_FFI_ERR_CH_TARGET -27
 
-// Another channel error, one of the crate's own invariants
+// Another channel error, or one of the crate's own invariants
 #define SV2_FFI_ERR_CH_OTHER -28
 
 // An active job whose `ntime_start` is below the chain tip's
@@ -255,6 +256,16 @@
 // SetGroupChannel
 #define SV2_FFI_MSG_SET_GROUP_CHANNEL 37
 
+// One client extended channel.  Opaque to C.
+typedef struct Sv2FfiClientExtendedChannel Sv2FfiClientExtendedChannel;
+
+// A client-side group mining channel (`channels_sv2::client::group::GroupChannel`).
+// Opaque to C.
+typedef struct Sv2FfiClientGroupChannel Sv2FfiClientGroupChannel;
+
+// One client standard channel.  Opaque to C.
+typedef struct Sv2FfiClientStandardChannel Sv2FfiClientStandardChannel;
+
 // One extended channel.  Opaque to C.
 typedef struct Sv2FfiExtendedChannel Sv2FfiExtendedChannel;
 
@@ -275,6 +286,162 @@ typedef struct Sv2FfiBytes {
   const uint8_t *data;
   uint32_t len;
 } Sv2FfiBytes;
+
+// Parameters for opening a client mining channel from an
+// OpenExtendedMiningChannel.Success or OpenStandardMiningChannel.Success
+// reply.
+typedef struct Sv2FfiClientChannelOpen {
+  // `channel_id` assigned by Open{Extended,Standard}MiningChannel.Success
+  uint32_t channel_id;
+  // `user_identity` sent in Open{Extended,Standard}MiningChannel; UTF-8
+  struct Sv2FfiBytes user_identity;
+  // `nominal_hash_rate` sent in Open{Extended,Standard}MiningChannel
+  float nominal_hash_rate;
+  // `target` from Open{Extended,Standard}MiningChannel.Success: 32 bytes
+  // as on the wire
+  const uint8_t *target;
+  // `extranonce_prefix` from Open{Extended,Standard}MiningChannel.Success
+  struct Sv2FfiBytes extranonce_prefix;
+  // Extended channels: `extranonce_size` (rollable bytes) from
+  // OpenExtendedMiningChannel.Success.  Ignored by
+  // `sv2_ffi_client_standard_channel_new()`.
+  uint16_t extranonce_size;
+  // How many past jobs the channel keeps under a tip for shares still
+  // coming on them; 0 for the crate's default (16)
+  uint32_t max_past_jobs;
+  // Extended channels: opened without `REQUIRES_VERSION_ROLLING`.  Share
+  // validation still follows each job's `version_rolling_allowed`.
+  // Ignored by `sv2_ffi_client_standard_channel_new()`.
+  bool no_version_rolling;
+} Sv2FfiClientChannelOpen;
+
+// A channel's current chain tip (`prev_hash`, `nbits`, `ntime_start`).
+typedef struct Sv2FfiChainTip {
+  // Previous block hash: 32 bytes as on the wire
+  uint8_t prev_hash[32];
+  // Compact network difficulty target (`nbits`)
+  uint32_t nbits;
+  // Smallest valid block header `ntime` for this tip
+  uint32_t ntime_start;
+} Sv2FfiChainTip;
+
+// NewExtendedMiningJob (0x1f).  `merkle_path` is `merkle_path_count`
+// 32 byte hashes back to back.
+typedef struct Sv2FfiNewExtendedMiningJob {
+  uint32_t channel_id;
+  uint32_t job_id;
+  bool has_ntime_start;
+  uint32_t ntime_start;
+  uint32_t version;
+  bool version_rolling_allowed;
+  uint8_t merkle_path_count;
+  struct Sv2FfiBytes merkle_path;
+  struct Sv2FfiBytes coinbase_tx_prefix;
+  struct Sv2FfiBytes coinbase_tx_suffix;
+} Sv2FfiNewExtendedMiningJob;
+
+// SetNewPrevHash of the mining protocol (0x20)
+typedef struct Sv2FfiSetNewPrevHashMining {
+  uint32_t channel_id;
+  uint32_t job_id;
+  uint8_t prev_hash[32];
+  uint32_t ntime_start;
+  uint32_t nbits;
+} Sv2FfiSetNewPrevHashMining;
+
+// The active job of a client extended channel.  Every `Sv2FfiBytes` field
+// points into the caller buffer passed to
+// `sv2_ffi_client_extended_channel_active_job()` and is never NULL even
+// when `len` is 0, so the record is valid for as long as the caller keeps
+// that buffer unchanged.
+typedef struct Sv2FfiClientExtendedJob {
+  uint32_t job_id;
+  uint32_t ntime_start;
+  uint32_t version;
+  bool version_rolling_allowed;
+  uint8_t merkle_path_count;
+  // `merkle_path_count` 32 byte hashes back to back
+  struct Sv2FfiBytes merkle_path;
+  // Coinbase bytes before the extranonce (BIP141 witness bytes stripped)
+  struct Sv2FfiBytes coinbase_tx_prefix;
+  // Coinbase bytes after the extranonce (BIP141 witness bytes stripped)
+  struct Sv2FfiBytes coinbase_tx_suffix;
+  // Extranonce prefix captured when this job was created
+  struct Sv2FfiBytes extranonce_prefix;
+  // Share target for this job: 32 bytes as on the wire
+  uint8_t target[32];
+} Sv2FfiClientExtendedJob;
+
+// SubmitSharesExtended (0x1b)
+typedef struct Sv2FfiSubmitSharesExtended {
+  uint32_t channel_id;
+  uint32_t sequence_number;
+  uint32_t job_id;
+  uint32_t nonce;
+  uint32_t ntime;
+  uint32_t version;
+  struct Sv2FfiBytes extranonce;
+} Sv2FfiSubmitSharesExtended;
+
+// A client channel's share accounting
+// (`channels_sv2::client::share_accounting::ShareAccounting`).
+// `validate_share` updates the `validated_*`, `last_share_sequence_number`,
+// `best_diff` and `blocks_found` fields locally; `on_share_acknowledgement`
+// and `on_share_rejection` record the upstream server's replies.
+typedef struct Sv2FfiClientShareAccounting {
+  // Sequence number of the last locally validated share
+  uint32_t last_share_sequence_number;
+  // Shares that passed local validation on this channel
+  uint32_t validated_shares;
+  // Cumulative job-target work of locally validated shares
+  double validated_work_sum;
+  // Shares acknowledged by upstream SubmitShares.Success messages
+  uint32_t acknowledged_shares;
+  // Cumulative work acknowledged by upstream SubmitShares.Success messages
+  uint64_t acknowledged_work_sum;
+  // Shares rejected by upstream SubmitShares.Error messages
+  uint32_t shares_rejected;
+  // The highest difficulty among locally validated shares
+  double best_diff;
+  // Locally validated shares that met the network target
+  uint32_t blocks_found;
+} Sv2FfiClientShareAccounting;
+
+// NewMiningJob (0x15).  `has_ntime_start` false is a future job.
+typedef struct Sv2FfiNewMiningJob {
+  uint32_t channel_id;
+  uint32_t job_id;
+  bool has_ntime_start;
+  uint32_t ntime_start;
+  uint32_t version;
+  uint8_t merkle_root[32];
+} Sv2FfiNewMiningJob;
+
+// The active job of a client standard channel.  Plain value data with no
+// borrowed pointers.
+typedef struct Sv2FfiClientStandardJob {
+  uint32_t job_id;
+  uint32_t ntime_start;
+  uint32_t version;
+  uint8_t merkle_root[32];
+  // Extranonce prefix captured when this job was created (first
+  // `extranonce_prefix_len` bytes are valid, at most 32)
+  uint8_t extranonce_prefix[32];
+  // Number of valid bytes in `extranonce_prefix` (0..=32)
+  uint8_t extranonce_prefix_len;
+  // Share target for this job: 32 bytes as on the wire
+  uint8_t target[32];
+} Sv2FfiClientStandardJob;
+
+// SubmitSharesStandard (0x1a)
+typedef struct Sv2FfiSubmitSharesStandard {
+  uint32_t channel_id;
+  uint32_t sequence_number;
+  uint32_t job_id;
+  uint32_t nonce;
+  uint32_t ntime;
+  uint32_t version;
+} Sv2FfiSubmitSharesStandard;
 
 // What OpenStandardMiningChannel or OpenExtendedMiningChannel asked for,
 // and the server's policy for the channel.  The crate's pool tag is left
@@ -335,17 +502,6 @@ typedef struct Sv2FfiPrebuiltJob {
   struct Sv2FfiBytes merkle_path;
 } Sv2FfiPrebuiltJob;
 
-// SubmitSharesExtended (0x1b)
-typedef struct Sv2FfiSubmitSharesExtended {
-  uint32_t channel_id;
-  uint32_t sequence_number;
-  uint32_t job_id;
-  uint32_t nonce;
-  uint32_t ntime;
-  uint32_t version;
-  struct Sv2FfiBytes extranonce;
-} Sv2FfiSubmitSharesExtended;
-
 // A channel's share accounting, as the crate keeps it on every share it
 // validates (`channels_sv2::server::share_accounting::ShareAccounting`).
 // The `last_*` fields are what a SubmitShares.Success carries:
@@ -374,16 +530,6 @@ typedef struct Sv2FfiShareAccounting {
   // Accepted shares that found a block
   uint32_t blocks_found;
 } Sv2FfiShareAccounting;
-
-// SubmitSharesStandard (0x1a)
-typedef struct Sv2FfiSubmitSharesStandard {
-  uint32_t channel_id;
-  uint32_t sequence_number;
-  uint32_t job_id;
-  uint32_t nonce;
-  uint32_t ntime;
-  uint32_t version;
-} Sv2FfiSubmitSharesStandard;
 
 // SetupConnection (0x00)
 typedef struct Sv2FfiSetupConnection {
@@ -503,40 +649,6 @@ typedef struct Sv2FfiSetGroupChannel {
   struct Sv2FfiBytes channel_ids;
 } Sv2FfiSetGroupChannel;
 
-// NewMiningJob (0x15).  `has_ntime_start` false is a future job.
-typedef struct Sv2FfiNewMiningJob {
-  uint32_t channel_id;
-  uint32_t job_id;
-  bool has_ntime_start;
-  uint32_t ntime_start;
-  uint32_t version;
-  uint8_t merkle_root[32];
-} Sv2FfiNewMiningJob;
-
-// NewExtendedMiningJob (0x1f).  `merkle_path` is `merkle_path_count`
-// 32 byte hashes back to back.
-typedef struct Sv2FfiNewExtendedMiningJob {
-  uint32_t channel_id;
-  uint32_t job_id;
-  bool has_ntime_start;
-  uint32_t ntime_start;
-  uint32_t version;
-  bool version_rolling_allowed;
-  uint8_t merkle_path_count;
-  struct Sv2FfiBytes merkle_path;
-  struct Sv2FfiBytes coinbase_tx_prefix;
-  struct Sv2FfiBytes coinbase_tx_suffix;
-} Sv2FfiNewExtendedMiningJob;
-
-// SetNewPrevHash of the mining protocol (0x20)
-typedef struct Sv2FfiSetNewPrevHashMining {
-  uint32_t channel_id;
-  uint32_t job_id;
-  uint8_t prev_hash[32];
-  uint32_t ntime_start;
-  uint32_t nbits;
-} Sv2FfiSetNewPrevHashMining;
-
 // SetCustomMiningJob (0x22).  `merkle_path` is `merkle_path_count` 32
 // byte hashes back to back.
 typedef struct Sv2FfiSetCustomMiningJob {
@@ -631,6 +743,456 @@ extern "C" {
 // in OpenMiningChannel.Error, UpdateChannel.Error or SubmitShares.Error.
 // Empty for a status that has none.
 struct Sv2FfiBytes sv2_ffi_channel_error_code(int32_t status);
+
+// Open a client extended channel from an OpenExtendedMiningChannel.Success
+// reply.  Returns NULL with `*status` set on error (zero target is
+// `SV2_FFI_ERR_CH_TARGET`, extranonce prefix + rollable size above 32 bytes
+// is `SV2_FFI_ERR_CH_EXTRANONCE_SIZE`, non-UTF-8 `user_identity` is
+// `SV2_FFI_ERR_INVALID`).  Free with
+// `sv2_ffi_client_extended_channel_free()`.
+//
+// # Safety
+// `o` must point at a record whose byte fields describe readable memory and
+// whose `target` points at 32 bytes, and `status` must be NULL or writable.
+struct Sv2FfiClientExtendedChannel *sv2_ffi_client_extended_channel_new(const struct Sv2FfiClientChannelOpen *o,
+                                                                        int32_t *status);
+
+// Free a client extended channel.
+//
+// # Safety
+// `ch` must be NULL or a pointer from
+// `sv2_ffi_client_extended_channel_new()`, not freed before.
+void sv2_ffi_client_extended_channel_free(struct Sv2FfiClientExtendedChannel *ch);
+
+// The channel's current extranonce prefix, written to `out` (capacity
+// `cap`).  Returns its length, or `SV2_FFI_ERR_OVERFLOW`.
+//
+// # Safety
+// `ch` must be a live channel and `out` must point at `cap` writable bytes
+// (or be NULL when `cap` is 0).
+int32_t sv2_ffi_client_extended_channel_extranonce_prefix(const struct Sv2FfiClientExtendedChannel *ch,
+                                                          uint8_t *out,
+                                                          uint32_t cap);
+
+// SetExtranoncePrefix: replace the channel's extranonce prefix.  Jobs
+// received before this call keep the prefix bytes they were created under;
+// new jobs use `prefix`.  Refused with `SV2_FFI_ERR_CH_EXTRANONCE_SIZE` if
+// `prefix_len` plus the channel's rollable extranonce size exceeds 32 bytes.
+//
+// # Safety
+// `ch` must be a live channel and `prefix` must point at `prefix_len`
+// readable bytes (or be NULL when `prefix_len` is 0).
+int32_t sv2_ffi_client_extended_channel_set_extranonce_prefix(struct Sv2FfiClientExtendedChannel *ch,
+                                                              const uint8_t *prefix,
+                                                              uint32_t prefix_len);
+
+// The channel's rollable extranonce size in bytes, or
+// `SV2_FFI_ERR_INVALID` when `ch` is NULL.
+//
+// # Safety
+// `ch` must be NULL or a live channel.
+int32_t sv2_ffi_client_extended_channel_rollable_extranonce_size(const struct Sv2FfiClientExtendedChannel *ch);
+
+// The channel's current target, written to `out` (32 bytes, as on the
+// wire).
+//
+// # Safety
+// `ch` must be a live channel and `out` must point at 32 writable bytes.
+int32_t sv2_ffi_client_extended_channel_target(const struct Sv2FfiClientExtendedChannel *ch,
+                                               uint8_t *out);
+
+// SetTarget: update the target for jobs that follow and for queued future
+// jobs activated after this call; active and past jobs keep their own.  A
+// zero target is refused with `SV2_FFI_ERR_CH_TARGET`.
+//
+// # Safety
+// `ch` must be a live channel and `target` must point at 32 readable bytes.
+int32_t sv2_ffi_client_extended_channel_set_target(struct Sv2FfiClientExtendedChannel *ch,
+                                                   const uint8_t *target);
+
+// The channel's current chain tip, written to `*out`, or
+// `SV2_FFI_ERR_CH_CHAIN_TIP` before a tip has been set.
+//
+// # Safety
+// `ch` must be a live channel and `out` must be writable.
+int32_t sv2_ffi_client_extended_channel_chain_tip(const struct Sv2FfiClientExtendedChannel *ch,
+                                                  struct Sv2FfiChainTip *out);
+
+// Handle a NewExtendedMiningJob (addressed to this channel or to its group
+// channel).  A future job (`has_ntime_start` false) is queued until
+// `sv2_ffi_client_extended_channel_on_set_new_prev_hash()`, leaving any
+// active job untouched; otherwise it becomes the active job and the
+// displaced active job moves to past jobs (`SV2_FFI_ERR_CH_NTIME_START` if
+// `ntime_start` is below the current tip's, `SV2_FFI_ERR_CH_COINBASE` if
+// BIP141 stripping fails).
+//
+// # Safety
+// `ch` must be a live channel and `job` must point at a record whose byte
+// fields describe readable memory.
+int32_t sv2_ffi_client_extended_channel_on_new_extended_mining_job(struct Sv2FfiClientExtendedChannel *ch,
+                                                                   const struct Sv2FfiNewExtendedMiningJob *job);
+
+// Handle a mining SetNewPrevHash: activates the matching future job, drops
+// the other future jobs, marks the previous active and past jobs stale, and
+// updates the channel's chain tip.  Returns `SV2_FFI_ERR_CH_JOB_ID` if
+// `job_id` is not in the future queue, leaving the channel untouched.
+//
+// # Safety
+// `ch` must be a live channel and `msg` must be readable.
+int32_t sv2_ffi_client_extended_channel_on_set_new_prev_hash(struct Sv2FfiClientExtendedChannel *ch,
+                                                             const struct Sv2FfiSetNewPrevHashMining *msg);
+
+// Copy the channel's active job into `*out`, writing its variable length
+// fields (`merkle_path`, `coinbase_tx_prefix`, `coinbase_tx_suffix`,
+// `extranonce_prefix`) into the caller buffer `buf` (capacity `cap`) and
+// pointing the `Sv2FfiBytes` fields of `*out` there.
+//
+// Returns `SV2_FFI_ERR_CH_JOB_ID` when no job is active yet.  When `cap`
+// is smaller than the total bytes needed, sets `*needed` (if non-NULL) to
+// the required capacity and returns `SV2_FFI_ERR_OVERFLOW` without writing
+// `buf` or `*out`; pass `NULL, 0, &needed` to query the required size.  On
+// `SV2_FFI_OK`, `*needed` (if non-NULL) receives the bytes written.
+//
+// # Safety
+// `ch` must be a live channel, `out` must be writable, `buf` must point at
+// `cap` writable bytes (or be NULL when `cap` is 0), and `needed` must be
+// NULL or writable.
+int32_t sv2_ffi_client_extended_channel_active_job(const struct Sv2FfiClientExtendedChannel *ch,
+                                                   struct Sv2FfiClientExtendedJob *out,
+                                                   uint8_t *buf,
+                                                   uint32_t cap,
+                                                   uint32_t *needed);
+
+// Validate a candidate SubmitSharesExtended before sending it upstream.
+// Returns `SV2_FFI_SHARE_VALID` or `SV2_FFI_SHARE_BLOCK` with the double
+// SHA-256 block header hash in `hash` (32 bytes), or a
+// `SV2_FFI_ERR_SHARE_*` code.
+//
+// # Safety
+// `ch` must be a live channel, `share` must point at a record whose
+// `extranonce` describes readable memory, and `hash` must point at 32
+// writable bytes.
+int32_t sv2_ffi_client_extended_channel_validate_share(struct Sv2FfiClientExtendedChannel *ch,
+                                                       const struct Sv2FfiSubmitSharesExtended *share,
+                                                       uint8_t *hash);
+
+// Record an upstream SubmitShares.Success (`new_submits_accepted_count`,
+// `new_shares_sum`) in the channel's share accounting.
+//
+// # Safety
+// `ch` must be a live channel.
+int32_t sv2_ffi_client_extended_channel_on_share_acknowledgement(struct Sv2FfiClientExtendedChannel *ch,
+                                                                 uint32_t new_submits_accepted_count,
+                                                                 uint64_t new_shares_sum);
+
+// Record an upstream SubmitShares.Error (`error_code` bytes) in the
+// channel's share accounting.  Unrecognized or non-UTF-8 codes are counted
+// under the crate's `"unknown"` bucket.
+//
+// # Safety
+// `ch` must be a live channel and `error_code` must point at
+// `error_code_len` readable bytes (or be NULL when `error_code_len` is 0).
+int32_t sv2_ffi_client_extended_channel_on_share_rejection(struct Sv2FfiClientExtendedChannel *ch,
+                                                           const uint8_t *error_code,
+                                                           uint32_t error_code_len);
+
+// Read the channel's share accounting into `*out`.
+//
+// # Safety
+// `ch` must be a live channel and `out` must be writable.
+int32_t sv2_ffi_client_extended_channel_share_accounting(const struct Sv2FfiClientExtendedChannel *ch,
+                                                         struct Sv2FfiClientShareAccounting *out);
+
+// Create a client group channel with the given `group_channel_id`.
+// Free with `sv2_ffi_client_group_channel_free()`.
+struct Sv2FfiClientGroupChannel *sv2_ffi_client_group_channel_new(uint32_t group_channel_id);
+
+// # Safety
+// `ch` must be NULL or a pointer from `sv2_ffi_client_group_channel_new()`,
+// not freed before.
+void sv2_ffi_client_group_channel_free(struct Sv2FfiClientGroupChannel *ch);
+
+// Read the group's `group_channel_id` into `*out`.
+//
+// # Safety
+// `ch` must be a live group channel and `out` must be writable.
+int32_t sv2_ffi_client_group_channel_id(const struct Sv2FfiClientGroupChannel *ch, uint32_t *out);
+
+// Add a member `channel_id` with its `full_extranonce_size` (for a
+// standard channel, its extranonce prefix length; for an extended channel,
+// prefix length plus rollable extranonce size).  The first channel sets
+// the group's full extranonce size; later channels with a different size
+// fail with `SV2_FFI_ERR_CH_EXTRANONCE_SIZE`.
+//
+// # Safety
+// `ch` must be a live group channel.
+int32_t sv2_ffi_client_group_channel_add_channel_id(struct Sv2FfiClientGroupChannel *ch,
+                                                    uint32_t channel_id,
+                                                    uint32_t full_extranonce_size);
+
+// Remove `channel_id` from the group channel (no-op if not present).
+//
+// # Safety
+// `ch` must be a live group channel.
+int32_t sv2_ffi_client_group_channel_remove_channel_id(struct Sv2FfiClientGroupChannel *ch,
+                                                       uint32_t channel_id);
+
+// Whether `channel_id` currently belongs to the group channel (false if
+// `ch` is NULL).
+//
+// # Safety
+// `ch` must be NULL or a live group channel.
+bool sv2_ffi_client_group_channel_has_channel_id(const struct Sv2FfiClientGroupChannel *ch,
+                                                 uint32_t channel_id);
+
+// Copy the group's member channel IDs (in unspecified order) into `out`
+// (capacity `cap` elements).
+//
+// When `cap` is smaller than the number of member channels, sets `*needed`
+// (if non-NULL) to the required count and returns `SV2_FFI_ERR_OVERFLOW`
+// without writing `out`; pass `NULL, 0, &needed` to query the count.  On
+// `SV2_FFI_OK`, `*needed` (if non-NULL) receives the count written.
+//
+// # Safety
+// `ch` must be a live group channel, `out` must point at `cap` writable
+// `uint32_t` values (or be NULL when `cap` is 0), and `needed` must be
+// NULL or writable.
+int32_t sv2_ffi_client_group_channel_channel_ids(const struct Sv2FfiClientGroupChannel *ch,
+                                                 uint32_t *out,
+                                                 uint32_t cap,
+                                                 uint32_t *needed);
+
+// The group's full extranonce size (>= 0), `SV2_FFI_ERR_CH_EXTRANONCE_SIZE`
+// before any channel has been added, or `SV2_FFI_ERR_INVALID` if `ch` is
+// NULL.
+//
+// # Safety
+// `ch` must be a live group channel.
+int32_t sv2_ffi_client_group_channel_full_extranonce_size(const struct Sv2FfiClientGroupChannel *ch);
+
+// Handle a NewExtendedMiningJob addressed to this group channel.  A
+// future job (`has_ntime_start` false) is stored in the bounded future
+// queue (evicting the oldest beyond `MAX_FUTURE_JOBS`); otherwise it
+// becomes the group's active job.
+//
+// # Safety
+// `ch` must be a live group channel and `job` must point at a record whose
+// byte fields describe readable memory.
+int32_t sv2_ffi_client_group_channel_on_new_extended_mining_job(struct Sv2FfiClientGroupChannel *ch,
+                                                                const struct Sv2FfiNewExtendedMiningJob *job);
+
+// Handle a mining SetNewPrevHash: activates the matching future job (with
+// `ntime_start` from `msg`) and clears all other future jobs.  Returns
+// `SV2_FFI_ERR_CH_JOB_ID` if `job_id` is not in the future queue, leaving
+// the group channel untouched.
+//
+// # Safety
+// `ch` must be a live group channel and `msg` must be readable.
+int32_t sv2_ffi_client_group_channel_on_set_new_prev_hash(struct Sv2FfiClientGroupChannel *ch,
+                                                          const struct Sv2FfiSetNewPrevHashMining *msg);
+
+// Copy the group's active job into `*out`, writing its variable length
+// fields (`merkle_path`, `coinbase_tx_prefix`, `coinbase_tx_suffix`) into
+// the caller buffer `buf` (capacity `cap`) and pointing the `Sv2FfiBytes`
+// fields of `*out` there.  The resulting `Sv2FfiNewExtendedMiningJob` can
+// be passed directly to `sv2_ffi_client_standard_channel_on_new_group_channel_job()`
+// or `sv2_ffi_client_extended_channel_on_new_extended_mining_job()`.
+//
+// Returns `SV2_FFI_ERR_CH_JOB_ID` when no job is active yet.  When `cap`
+// is smaller than the total bytes needed, sets `*needed` (if non-NULL) to
+// the required capacity and returns `SV2_FFI_ERR_OVERFLOW` without writing
+// `buf` or `*out`; pass `NULL, 0, &needed` to query the required size.  On
+// `SV2_FFI_OK`, `*needed` (if non-NULL) receives the bytes written.
+//
+// # Safety
+// `ch` must be a live group channel, `out` must be writable, `buf` must
+// point at `cap` writable bytes (or be NULL when `cap` is 0), and `needed`
+// must be NULL or writable.
+int32_t sv2_ffi_client_group_channel_active_job(const struct Sv2FfiClientGroupChannel *ch,
+                                                struct Sv2FfiNewExtendedMiningJob *out,
+                                                uint8_t *buf,
+                                                uint32_t cap,
+                                                uint32_t *needed);
+
+// Copy a queued future job by `job_id` into `*out` using the same caller
+// buffer contract as `sv2_ffi_client_group_channel_active_job()`.
+// Returns `SV2_FFI_ERR_CH_JOB_ID` if `job_id` is not in the future queue;
+// `sv2_ffi_client_group_channel_future_job_ids()` lists the queued IDs.
+//
+// # Safety
+// `ch` must be a live group channel, `out` must be writable, `buf` must
+// point at `cap` writable bytes (or be NULL when `cap` is 0), and `needed`
+// must be NULL or writable.
+int32_t sv2_ffi_client_group_channel_future_job(const struct Sv2FfiClientGroupChannel *ch,
+                                                uint32_t job_id,
+                                                struct Sv2FfiNewExtendedMiningJob *out,
+                                                uint8_t *buf,
+                                                uint32_t cap,
+                                                uint32_t *needed);
+
+// The number of queued future jobs on this group channel (>= 0), or
+// `SV2_FFI_ERR_INVALID` if `ch` is NULL.
+//
+// # Safety
+// `ch` must be a live group channel.
+int32_t sv2_ffi_client_group_channel_future_jobs_count(const struct Sv2FfiClientGroupChannel *ch);
+
+// Copy the `job_id`s of the group's queued future jobs (in unspecified
+// order) into `out` (capacity `cap` elements), so that each can be read
+// with `sv2_ffi_client_group_channel_future_job()`, for instance to hand
+// the queued jobs to a newly added member channel.
+//
+// When `cap` is smaller than the number of queued future jobs, sets
+// `*needed` (if non-NULL) to the required count and returns
+// `SV2_FFI_ERR_OVERFLOW` without writing `out`; pass `NULL, 0, &needed` to
+// query the count.  On `SV2_FFI_OK`, `*needed` (if non-NULL) receives the
+// count written.
+//
+// # Safety
+// `ch` must be a live group channel, `out` must point at `cap` writable
+// `uint32_t` values (or be NULL when `cap` is 0), and `needed` must be
+// NULL or writable.
+int32_t sv2_ffi_client_group_channel_future_job_ids(const struct Sv2FfiClientGroupChannel *ch,
+                                                    uint32_t *out,
+                                                    uint32_t cap,
+                                                    uint32_t *needed);
+
+// Open a client standard channel from an OpenStandardMiningChannel.Success
+// reply.  Ignores `o->extranonce_size` and `o->no_version_rolling`.
+// Returns NULL with `*status` set on error (zero target is
+// `SV2_FFI_ERR_CH_TARGET`, extranonce prefix above 32 bytes is
+// `SV2_FFI_ERR_CH_EXTRANONCE_SIZE`, non-UTF-8 `user_identity` is
+// `SV2_FFI_ERR_INVALID`).  Free with
+// `sv2_ffi_client_standard_channel_free()`.
+//
+// # Safety
+// `o` must point at a record whose byte fields describe readable memory and
+// whose `target` points at 32 bytes, and `status` must be NULL or writable.
+struct Sv2FfiClientStandardChannel *sv2_ffi_client_standard_channel_new(const struct Sv2FfiClientChannelOpen *o,
+                                                                        int32_t *status);
+
+// Free a client standard channel.
+//
+// # Safety
+// `ch` must be NULL or a pointer from
+// `sv2_ffi_client_standard_channel_new()`, not freed before.
+void sv2_ffi_client_standard_channel_free(struct Sv2FfiClientStandardChannel *ch);
+
+// As `sv2_ffi_client_extended_channel_extranonce_prefix()`.
+//
+// # Safety
+// `ch` must be a live channel and `out` must point at `cap` writable bytes
+// (or be NULL when `cap` is 0).
+int32_t sv2_ffi_client_standard_channel_extranonce_prefix(const struct Sv2FfiClientStandardChannel *ch,
+                                                          uint8_t *out,
+                                                          uint32_t cap);
+
+// SetExtranoncePrefix: replace the channel's extranonce prefix.  Jobs
+// received before this call keep the prefix bytes they were created under;
+// new jobs use `prefix`.  Refused with `SV2_FFI_ERR_CH_EXTRANONCE_SIZE` if
+// `prefix_len` exceeds 32 bytes.
+//
+// # Safety
+// `ch` must be a live channel and `prefix` must point at `prefix_len`
+// readable bytes (or be NULL when `prefix_len` is 0).
+int32_t sv2_ffi_client_standard_channel_set_extranonce_prefix(struct Sv2FfiClientStandardChannel *ch,
+                                                              const uint8_t *prefix,
+                                                              uint32_t prefix_len);
+
+// As `sv2_ffi_client_extended_channel_target()`.
+//
+// # Safety
+// `ch` must be a live channel and `out` must point at 32 writable bytes.
+int32_t sv2_ffi_client_standard_channel_target(const struct Sv2FfiClientStandardChannel *ch,
+                                               uint8_t *out);
+
+// As `sv2_ffi_client_extended_channel_set_target()`.
+//
+// # Safety
+// `ch` must be a live channel and `target` must point at 32 readable bytes.
+int32_t sv2_ffi_client_standard_channel_set_target(struct Sv2FfiClientStandardChannel *ch,
+                                                   const uint8_t *target);
+
+// As `sv2_ffi_client_extended_channel_chain_tip()`.
+//
+// # Safety
+// `ch` must be a live channel and `out` must be writable.
+int32_t sv2_ffi_client_standard_channel_chain_tip(const struct Sv2FfiClientStandardChannel *ch,
+                                                  struct Sv2FfiChainTip *out);
+
+// Handle a NewMiningJob addressed to this standard channel.  A future job
+// (`has_ntime_start` false) is queued until
+// `sv2_ffi_client_standard_channel_on_set_new_prev_hash()`; otherwise it
+// becomes the active job (`SV2_FFI_ERR_CH_NTIME_START` if `ntime_start` is
+// below the current tip's).
+//
+// # Safety
+// `ch` must be a live channel and `job` must be readable.
+int32_t sv2_ffi_client_standard_channel_on_new_mining_job(struct Sv2FfiClientStandardChannel *ch,
+                                                          const struct Sv2FfiNewMiningJob *job);
+
+// Handle a NewExtendedMiningJob addressed to the group channel this
+// standard channel belongs to: derives the job's merkle root using this
+// channel's extranonce prefix and installs it as a future or active
+// standard job.  Returns `SV2_FFI_ERR_CH_COINBASE` if the coinbase bytes
+// are malformed, or `SV2_FFI_ERR_CH_NTIME_START` if active with
+// `ntime_start` below the current tip's.
+//
+// # Safety
+// `ch` must be a live channel and `job` must point at a record whose byte
+// fields describe readable memory.
+int32_t sv2_ffi_client_standard_channel_on_new_group_channel_job(struct Sv2FfiClientStandardChannel *ch,
+                                                                 const struct Sv2FfiNewExtendedMiningJob *job);
+
+// As `sv2_ffi_client_extended_channel_on_set_new_prev_hash()`.
+//
+// # Safety
+// `ch` must be a live channel and `msg` must be readable.
+int32_t sv2_ffi_client_standard_channel_on_set_new_prev_hash(struct Sv2FfiClientStandardChannel *ch,
+                                                             const struct Sv2FfiSetNewPrevHashMining *msg);
+
+// Read the channel's active job into `*out`, or `SV2_FFI_ERR_CH_JOB_ID`
+// when no job is active yet.  `*out` holds plain value data with no
+// borrowed pointers.
+//
+// # Safety
+// `ch` must be a live channel and `out` must be writable.
+int32_t sv2_ffi_client_standard_channel_active_job(const struct Sv2FfiClientStandardChannel *ch,
+                                                   struct Sv2FfiClientStandardJob *out);
+
+// Validate a candidate SubmitSharesStandard before sending it upstream, as
+// `sv2_ffi_client_extended_channel_validate_share()`.
+//
+// # Safety
+// `ch` must be a live channel, `share` must be readable, and `hash` must
+// point at 32 writable bytes.
+int32_t sv2_ffi_client_standard_channel_validate_share(struct Sv2FfiClientStandardChannel *ch,
+                                                       const struct Sv2FfiSubmitSharesStandard *share,
+                                                       uint8_t *hash);
+
+// As `sv2_ffi_client_extended_channel_on_share_acknowledgement()`.
+//
+// # Safety
+// `ch` must be a live channel.
+int32_t sv2_ffi_client_standard_channel_on_share_acknowledgement(struct Sv2FfiClientStandardChannel *ch,
+                                                                 uint32_t new_submits_accepted_count,
+                                                                 uint64_t new_shares_sum);
+
+// As `sv2_ffi_client_extended_channel_on_share_rejection()`.
+//
+// # Safety
+// `ch` must be a live channel and `error_code` must point at
+// `error_code_len` readable bytes (or be NULL when `error_code_len` is 0).
+int32_t sv2_ffi_client_standard_channel_on_share_rejection(struct Sv2FfiClientStandardChannel *ch,
+                                                           const uint8_t *error_code,
+                                                           uint32_t error_code_len);
+
+// As `sv2_ffi_client_extended_channel_share_accounting()`.
+//
+// # Safety
+// `ch` must be a live channel and `out` must be writable.
+int32_t sv2_ffi_client_standard_channel_share_accounting(const struct Sv2FfiClientStandardChannel *ch,
+                                                         struct Sv2FfiClientShareAccounting *out);
 
 // Create an allocator for extranonces of `total_extranonce_len` bytes
 // (at most 32) that start with the `local_prefix_len` bytes at

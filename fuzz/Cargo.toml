@@ -45,6 +45,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "client_channel_share"
+path = "fuzz_targets/client_channel_share.rs"
+test = false
+doc = false
+bench = false
+
 # not part of any parent workspace
 [workspace]
 members = ["."]

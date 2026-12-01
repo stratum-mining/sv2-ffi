@@ -1,20 +1,25 @@
-//! Server-side mining channels through `channels_sv2`, laid out the way
-//! the `channels` module of sv2-uniffi is: an extranonce allocator and, as
-//! opaque objects, an extended and a standard server channel.
+//! Server-side and client-side mining channels through `channels_sv2`, laid
+//! out the way the `channels` module of sv2-uniffi is: an extranonce
+//! allocator, and extended and standard server and client channels as
+//! opaque objects.
 //!
-//! The application keeps everything that is its own (DATUM Gateway, for
-//! one, keeps the coinbase per difficulty tier, vardiff and the pool
-//! submission) and
-//! hands a channel each job as the bytes of the `NewExtendedMiningJob` it
-//! sends, a `Sv2FfiPrebuiltJob` (`channels_sv2::server::jobs::PrebuiltJob`).
-//! The crate allocates the extranonce prefix, issues the job ids, keeps the
-//! future, active, past and stale jobs with the target each was sent at
+//! On the server side, the application keeps everything that is its own
+//! (DATUM Gateway, for one, keeps the coinbase per difficulty tier, vardiff
+//! and the pool submission) and hands a channel each job as the bytes of the
+//! `NewExtendedMiningJob` it sends, a `Sv2FfiPrebuiltJob`
+//! (`channels_sv2::server::jobs::PrebuiltJob`).  The crate allocates the
+//! extranonce prefix, issues the job ids, keeps the future, active, past and
+//! stale jobs with the target each was sent at
 //! (`sv2_ffi_*_channel_job_target()`, the target a share is credited at),
-//! validates the shares: unknown or stale job id, extranonce size,
-//! version bits, ntime against the tip, the job's target, duplicates, and
-//! whether the hash meets the network target, and keeps the share
-//! accounting a SubmitShares.Success is built from
-//! (`sv2_ffi_*_channel_share_accounting()`).
+//! validates the shares, and keeps the share accounting a
+//! SubmitShares.Success is built from (`sv2_ffi_*_channel_share_accounting()`).
+//!
+//! On the client side, a channel takes the wire prefix and target from
+//! Open{Extended,Standard}MiningChannel.Success, tracks upstream jobs,
+//! chain-tip transitions, target updates and prefix rotations, exposes the
+//! active job and chain tip, validates candidate shares locally before
+//! submission, and reconciles local validation statistics with upstream
+//! SubmitShares.Success and SubmitShares.Error replies.
 //!
 //! Status codes: `SV2_FFI_OK`, `SV2_FFI_SHARE_VALID` or `SV2_FFI_SHARE_BLOCK`
 //! from share validation, or a negative `SV2_FFI_ERR_CH_*` /
@@ -25,9 +30,11 @@
 
 use crate::ffi::{guard, Sv2FfiBytes};
 
+pub mod client;
 pub mod extranonce;
 pub mod server;
 
+pub use client::*;
 pub use extranonce::*;
 pub use server::*;
 
@@ -40,21 +47,22 @@ pub const SV2_FFI_SHARE_BLOCK: i32 = 2;
 pub const SV2_FFI_ERR_CH_MAX_TARGET: i32 = -20;
 /// The nominal hashrate gives no target: "invalid-nominal-hashrate"
 pub const SV2_FFI_ERR_CH_NOMINAL_HASHRATE: i32 = -21;
-/// More rollable bytes asked for than the allocator leaves:
+/// More rollable bytes asked for than the allocator leaves, or an
+/// extranonce prefix + rollable size above 32 bytes:
 /// "min-extranonce-size-too-large"
 pub const SV2_FFI_ERR_CH_EXTRANONCE_SIZE: i32 = -22;
 /// The allocator has no prefix left: "channel-capacity-exhausted"
 pub const SV2_FFI_ERR_CH_CAPACITY: i32 = -23;
-/// No job with that id: no future one to activate, or none the channel
-/// takes shares on for its target
+/// No job with that id (or no active job yet): no future one to activate,
+/// or none the channel takes shares on for its target
 pub const SV2_FFI_ERR_CH_JOB_ID: i32 = -24;
-/// A non-future job before the channel has a chain tip
+/// The channel has no chain tip yet (for example before SetNewPrevHash)
 pub const SV2_FFI_ERR_CH_CHAIN_TIP: i32 = -25;
-/// The job's bytes do not form a coinbase around the extranonce slot
+/// The job's bytes do not form a valid coinbase
 pub const SV2_FFI_ERR_CH_COINBASE: i32 = -26;
-/// A zero target, or one above the channel's `max_target`
+/// A zero target, or (on a server channel) one above `max_target`
 pub const SV2_FFI_ERR_CH_TARGET: i32 = -27;
-/// Another channel error, one of the crate's own invariants
+/// Another channel error, or one of the crate's own invariants
 pub const SV2_FFI_ERR_CH_OTHER: i32 = -28;
 /// An active job whose `ntime_start` is below the chain tip's
 pub const SV2_FFI_ERR_CH_NTIME_START: i32 = -29;
@@ -207,7 +215,7 @@ pub extern "C" fn sv2_ffi_channel_error_code(status: i32) -> Sv2FfiBytes {
 mod tests {
     use super::*;
     use crate::messages::{Sv2FfiSubmitSharesExtended, Sv2FfiSubmitSharesStandard};
-    use crate::SV2_FFI_OK;
+    use crate::{SV2_FFI_ERR_OVERFLOW, SV2_FFI_OK};
     use core::ptr::null_mut;
 
     // A coinbase around a 12 byte extranonce slot in its scriptSig, split
@@ -780,6 +788,411 @@ mod tests {
             assert_eq!(second, job_id + 1);
             sv2_ffi_extended_channel_free(ch);
             sv2_ffi_extranonce_allocator_free(a);
+        }
+    }
+
+    #[test]
+    fn client_extended_and_standard_channels_pair_with_server_channels() {
+        let easy = [0xffu8; 32];
+        let (prefix, suffix) = coinbase();
+        let path_hashes = [0x11u8; 64];
+        unsafe {
+            let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 65535);
+            assert!(!a.is_null());
+
+            // Extended server + client round-trip
+            let mut status = 99;
+            let srv_ext = sv2_ffi_extended_channel_new(a, &open(7, &easy), &mut status);
+            assert!(!srv_ext.is_null());
+            assert_eq!(sv2_ffi_extended_channel_set_target(srv_ext, easy.as_ptr()), SV2_FFI_OK);
+
+            let mut srv_pfx = [0u8; 32];
+            let pfx_len = sv2_ffi_extended_channel_extranonce_prefix(srv_ext, srv_pfx.as_mut_ptr(), 32) as usize;
+            let roll_len = sv2_ffi_extranonce_allocator_rollable_size(a) as u16;
+
+            let cli_open = Sv2FfiClientChannelOpen {
+                channel_id: 7,
+                user_identity: Sv2FfiBytes::from_slice(b"worker"),
+                nominal_hash_rate: 1.0e6,
+                target: easy.as_ptr(),
+                extranonce_prefix: Sv2FfiBytes::from_slice(&srv_pfx[..pfx_len]),
+                extranonce_size: roll_len,
+                max_past_jobs: 4,
+                no_version_rolling: false,
+            };
+            let cli_ext = sv2_ffi_client_extended_channel_new(&cli_open, &mut status);
+            assert!(!cli_ext.is_null());
+            assert_eq!(status, SV2_FFI_OK);
+            assert_eq!(
+                sv2_ffi_client_extended_channel_rollable_extranonce_size(cli_ext),
+                roll_len as i32
+            );
+
+            let mut pj = job(&prefix, &suffix);
+            pj.merkle_path = Sv2FfiBytes::from_slice(&path_hashes);
+            let mut job_id = 0;
+            assert_eq!(
+                sv2_ffi_extended_channel_prebuilt_job(srv_ext, &pj, &mut job_id),
+                SV2_FFI_OK
+            );
+
+            let msg_job = crate::messages::Sv2FfiNewExtendedMiningJob {
+                channel_id: 7,
+                job_id,
+                has_ntime_start: false,
+                ntime_start: 0,
+                version: 0x2000_0000,
+                version_rolling_allowed: true,
+                merkle_path_count: 2,
+                merkle_path: Sv2FfiBytes::from_slice(&path_hashes),
+                coinbase_tx_prefix: Sv2FfiBytes::from_slice(&prefix),
+                coinbase_tx_suffix: Sv2FfiBytes::from_slice(&suffix),
+            };
+            assert_eq!(
+                sv2_ffi_client_extended_channel_on_new_extended_mining_job(cli_ext, &msg_job),
+                SV2_FFI_OK
+            );
+
+            // Rotate extranonce prefix before SetNewPrevHash: future job must retain captured prefix
+            let rotated = [0xcc, 0xdd, 0x00, 0x01];
+            assert_eq!(
+                sv2_ffi_client_extended_channel_set_extranonce_prefix(cli_ext, rotated.as_ptr(), rotated.len() as u32),
+                SV2_FFI_OK
+            );
+
+            let prev_hash = [0x42u8; 32];
+            assert_eq!(
+                sv2_ffi_extended_channel_activate_job(srv_ext, job_id, prev_hash.as_ptr(), 0x1d00ffff, 1_700_000_000),
+                SV2_FFI_OK
+            );
+            let snp = crate::messages::Sv2FfiSetNewPrevHashMining {
+                channel_id: 7,
+                job_id,
+                prev_hash,
+                ntime_start: 1_700_000_000,
+                nbits: 0x1d00ffff,
+            };
+            assert_eq!(
+                sv2_ffi_client_extended_channel_on_set_new_prev_hash(cli_ext, &snp),
+                SV2_FFI_OK
+            );
+
+            let mut active_job = core::mem::zeroed::<Sv2FfiClientExtendedJob>();
+            let mut job_buf = [0u8; 512];
+            let mut needed = 0u32;
+            assert_eq!(
+                sv2_ffi_client_extended_channel_active_job(cli_ext, &mut active_job, null_mut(), 0, &mut needed),
+                SV2_FFI_ERR_OVERFLOW
+            );
+            assert!(needed > 0 && (needed as usize) <= job_buf.len());
+            assert_eq!(
+                sv2_ffi_client_extended_channel_active_job(
+                    cli_ext,
+                    &mut active_job,
+                    job_buf.as_mut_ptr(),
+                    job_buf.len() as u32,
+                    &mut needed
+                ),
+                SV2_FFI_OK
+            );
+            assert_eq!(active_job.job_id, job_id);
+            assert_eq!(active_job.merkle_path_count, 2);
+            assert_eq!(active_job.extranonce_prefix.as_slice().unwrap(), &srv_pfx[..pfx_len]);
+            assert_eq!(active_job.merkle_path.as_slice().unwrap(), &path_hashes);
+
+            let en2 = [1u8, 2, 3, 4, 5, 6, 7, 8];
+            let share = Sv2FfiSubmitSharesExtended {
+                channel_id: 7,
+                sequence_number: 1,
+                job_id,
+                nonce: 99,
+                ntime: 1_700_000_001,
+                version: 0x2000_2000,
+                extranonce: Sv2FfiBytes::from_slice(&en2),
+            };
+            let (mut cli_hash, mut srv_hash) = ([0u8; 32], [0u8; 32]);
+            assert_eq!(
+                sv2_ffi_client_extended_channel_validate_share(cli_ext, &share, cli_hash.as_mut_ptr()),
+                SV2_FFI_SHARE_VALID
+            );
+            assert_eq!(validate_ext(srv_ext, &share, &mut srv_hash), SV2_FFI_SHARE_VALID);
+            assert_eq!(cli_hash, srv_hash);
+
+            let mut srv_acc = core::mem::zeroed::<Sv2FfiShareAccounting>();
+            assert_eq!(
+                sv2_ffi_extended_channel_share_accounting(srv_ext, &mut srv_acc),
+                SV2_FFI_OK
+            );
+            assert_eq!(
+                sv2_ffi_client_extended_channel_on_share_acknowledgement(
+                    cli_ext,
+                    srv_acc.last_batch_accepted,
+                    srv_acc.last_batch_work_sum
+                ),
+                SV2_FFI_OK
+            );
+            assert_eq!(
+                sv2_ffi_client_extended_channel_on_share_rejection(cli_ext, b"stale-share".as_ptr(), 11),
+                SV2_FFI_OK
+            );
+            let mut cli_acc = core::mem::zeroed::<Sv2FfiClientShareAccounting>();
+            assert_eq!(
+                sv2_ffi_client_extended_channel_share_accounting(cli_ext, &mut cli_acc),
+                SV2_FFI_OK
+            );
+            assert_eq!(cli_acc.validated_shares, 1);
+            assert_eq!(cli_acc.acknowledged_shares, 1);
+            assert_eq!(cli_acc.shares_rejected, 1);
+
+            // Standard server + client round-trip (including group job conversion)
+            let srv_std = sv2_ffi_standard_channel_new(a, &open(9, &easy), &mut status);
+            assert!(!srv_std.is_null());
+            assert_eq!(sv2_ffi_standard_channel_set_target(srv_std, easy.as_ptr()), SV2_FFI_OK);
+            let std_pfx_len = sv2_ffi_standard_channel_extranonce_prefix(srv_std, srv_pfx.as_mut_ptr(), 32) as usize;
+            let std_open = Sv2FfiClientChannelOpen {
+                channel_id: 9,
+                extranonce_prefix: Sv2FfiBytes::from_slice(&srv_pfx[..std_pfx_len]),
+                extranonce_size: 0,
+                ..cli_open
+            };
+            let cli_std = sv2_ffi_client_standard_channel_new(&std_open, &mut status);
+            assert!(!cli_std.is_null());
+
+            let (mut std_job_id, mut root) = (0u32, [0u8; 32]);
+            assert_eq!(
+                sv2_ffi_standard_channel_prebuilt_job(srv_std, &pj, &mut std_job_id, root.as_mut_ptr()),
+                SV2_FFI_OK
+            );
+            let grp_job = crate::messages::Sv2FfiNewExtendedMiningJob {
+                channel_id: 1,
+                job_id: std_job_id,
+                ..msg_job
+            };
+            assert_eq!(
+                sv2_ffi_client_standard_channel_on_new_group_channel_job(cli_std, &grp_job),
+                SV2_FFI_OK
+            );
+            assert_eq!(
+                sv2_ffi_standard_channel_activate_job(
+                    srv_std,
+                    std_job_id,
+                    prev_hash.as_ptr(),
+                    0x1d00ffff,
+                    1_700_000_000
+                ),
+                SV2_FFI_OK
+            );
+            let std_snp = crate::messages::Sv2FfiSetNewPrevHashMining {
+                channel_id: 9,
+                job_id: std_job_id,
+                ..snp
+            };
+            assert_eq!(
+                sv2_ffi_client_standard_channel_on_set_new_prev_hash(cli_std, &std_snp),
+                SV2_FFI_OK
+            );
+            let mut active_std = core::mem::zeroed::<Sv2FfiClientStandardJob>();
+            assert_eq!(
+                sv2_ffi_client_standard_channel_active_job(cli_std, &mut active_std),
+                SV2_FFI_OK
+            );
+            assert_eq!(active_std.merkle_root, root);
+            assert_eq!(active_std.extranonce_prefix_len as usize, std_pfx_len);
+            assert_eq!(
+                &active_std.extranonce_prefix[..active_std.extranonce_prefix_len as usize],
+                &srv_pfx[..std_pfx_len]
+            );
+
+            let std_share = Sv2FfiSubmitSharesStandard {
+                channel_id: 9,
+                sequence_number: 1,
+                job_id: std_job_id,
+                nonce: 7,
+                ntime: 1_700_000_002,
+                version: 0x2000_0000,
+            };
+            assert_eq!(
+                sv2_ffi_client_standard_channel_validate_share(cli_std, &std_share, cli_hash.as_mut_ptr()),
+                SV2_FFI_SHARE_VALID
+            );
+            assert_eq!(validate_std(srv_std, &std_share, &mut srv_hash), SV2_FFI_SHARE_VALID);
+            assert_eq!(cli_hash, srv_hash);
+
+            sv2_ffi_client_standard_channel_free(cli_std);
+            sv2_ffi_standard_channel_free(srv_std);
+            sv2_ffi_client_extended_channel_free(cli_ext);
+            sv2_ffi_extended_channel_free(srv_ext);
+            sv2_ffi_extranonce_allocator_free(a);
+        }
+    }
+
+    #[test]
+    fn client_group_channel_tracks_members_and_feeds_standard_channel() {
+        let (prefix, suffix) = coinbase();
+        let target = [0xffu8; 32];
+        let pfx = [0x11u8; 12];
+        let prev_hash = [0x42u8; 32];
+        let path = [0x5au8; 32];
+        unsafe {
+            let grp = sv2_ffi_client_group_channel_new(7);
+            assert!(!grp.is_null());
+
+            let mut gid = 0u32;
+            assert_eq!(sv2_ffi_client_group_channel_id(grp, &mut gid), SV2_FFI_OK);
+            assert_eq!(gid, 7);
+            assert_eq!(
+                sv2_ffi_client_group_channel_full_extranonce_size(grp),
+                SV2_FFI_ERR_CH_EXTRANONCE_SIZE
+            );
+
+            // Empty channel_ids query succeeds with 0
+            let mut count = 99u32;
+            assert_eq!(
+                sv2_ffi_client_group_channel_channel_ids(grp, null_mut(), 0, &mut count),
+                SV2_FFI_OK
+            );
+            assert_eq!(count, 0);
+
+            // First member sets full_extranonce_size; mismatched member rejected
+            assert_eq!(sv2_ffi_client_group_channel_add_channel_id(grp, 10, 12), SV2_FFI_OK);
+            assert_eq!(sv2_ffi_client_group_channel_add_channel_id(grp, 11, 12), SV2_FFI_OK);
+            assert_eq!(
+                sv2_ffi_client_group_channel_add_channel_id(grp, 12, 16),
+                SV2_FFI_ERR_CH_EXTRANONCE_SIZE
+            );
+            assert_eq!(sv2_ffi_client_group_channel_full_extranonce_size(grp), 12);
+            assert!(sv2_ffi_client_group_channel_has_channel_id(grp, 10));
+            assert!(sv2_ffi_client_group_channel_has_channel_id(grp, 11));
+            assert!(!sv2_ffi_client_group_channel_has_channel_id(grp, 12));
+
+            let mut ids = [0u32; 4];
+            assert_eq!(
+                sv2_ffi_client_group_channel_channel_ids(grp, null_mut(), 0, &mut count),
+                SV2_FFI_ERR_OVERFLOW
+            );
+            assert_eq!(count, 2);
+            assert_eq!(
+                sv2_ffi_client_group_channel_channel_ids(grp, ids.as_mut_ptr(), 4, &mut count),
+                SV2_FFI_OK
+            );
+            assert_eq!(count, 2);
+            let mut got = ids[..2].to_vec();
+            got.sort_unstable();
+            assert_eq!(got, vec![10, 11]);
+
+            assert_eq!(sv2_ffi_client_group_channel_remove_channel_id(grp, 11), SV2_FFI_OK);
+            assert!(!sv2_ffi_client_group_channel_has_channel_id(grp, 11));
+
+            // Queue a future job, inspect via future_job(), then activate via SetNewPrevHash
+            let future = crate::messages::Sv2FfiNewExtendedMiningJob {
+                channel_id: 7,
+                job_id: 42,
+                has_ntime_start: false,
+                ntime_start: 0,
+                version: 0x2000_0000,
+                version_rolling_allowed: true,
+                merkle_path_count: 1,
+                merkle_path: Sv2FfiBytes::from_slice(&path),
+                coinbase_tx_prefix: Sv2FfiBytes::from_slice(&prefix),
+                coinbase_tx_suffix: Sv2FfiBytes::from_slice(&suffix),
+            };
+            assert_eq!(
+                sv2_ffi_client_group_channel_on_new_extended_mining_job(grp, &future),
+                SV2_FFI_OK
+            );
+            assert_eq!(sv2_ffi_client_group_channel_future_jobs_count(grp), 1);
+            let mut job_ids = [0u32; 2];
+            let mut job_count = 0u32;
+            assert_eq!(
+                sv2_ffi_client_group_channel_future_job_ids(grp, null_mut(), 0, &mut job_count),
+                SV2_FFI_ERR_OVERFLOW
+            );
+            assert_eq!(job_count, 1);
+            assert_eq!(
+                sv2_ffi_client_group_channel_future_job_ids(grp, job_ids.as_mut_ptr(), 2, &mut job_count),
+                SV2_FFI_OK
+            );
+            assert_eq!((job_count, job_ids[0]), (1, future.job_id));
+
+            let mut out_job = core::mem::zeroed::<crate::messages::Sv2FfiNewExtendedMiningJob>();
+            let mut needed = 0u32;
+            assert_eq!(
+                sv2_ffi_client_group_channel_active_job(grp, &mut out_job, null_mut(), 0, &mut needed),
+                SV2_FFI_ERR_CH_JOB_ID
+            );
+            assert_eq!(
+                sv2_ffi_client_group_channel_future_job(grp, 42, &mut out_job, null_mut(), 0, &mut needed),
+                SV2_FFI_ERR_OVERFLOW
+            );
+            let expected_total = (path.len() + prefix.len() + suffix.len()) as u32;
+            assert_eq!(needed, expected_total);
+            let mut buf = vec![0u8; needed as usize];
+            assert_eq!(
+                sv2_ffi_client_group_channel_future_job(grp, 42, &mut out_job, buf.as_mut_ptr(), needed, &mut needed),
+                SV2_FFI_OK
+            );
+            assert!(!out_job.has_ntime_start);
+            assert_eq!(out_job.job_id, 42);
+
+            let snp = crate::messages::Sv2FfiSetNewPrevHashMining {
+                channel_id: 7,
+                job_id: 42,
+                prev_hash,
+                ntime_start: 1_700_000_000,
+                nbits: 0x207fffff,
+            };
+            assert_eq!(sv2_ffi_client_group_channel_on_set_new_prev_hash(grp, &snp), SV2_FFI_OK);
+            assert_eq!(sv2_ffi_client_group_channel_future_jobs_count(grp), 0);
+            assert_eq!(
+                sv2_ffi_client_group_channel_active_job(grp, &mut out_job, buf.as_mut_ptr(), needed, &mut needed),
+                SV2_FFI_OK
+            );
+            assert!(out_job.has_ntime_start);
+            assert_eq!(out_job.ntime_start, 1_700_000_000);
+            assert_eq!(out_job.merkle_path.as_slice().unwrap(), &path);
+            assert_eq!(out_job.coinbase_tx_prefix.as_slice().unwrap(), &prefix);
+            assert_eq!(out_job.coinbase_tx_suffix.as_slice().unwrap(), &suffix);
+
+            // Feed the group channel's active job directly into a member standard channel
+            let open = Sv2FfiClientChannelOpen {
+                channel_id: 10,
+                user_identity: Sv2FfiBytes::from_slice(b"grp.miner"),
+                nominal_hash_rate: 1.0e9,
+                target: target.as_ptr(),
+                extranonce_prefix: Sv2FfiBytes::from_slice(&pfx),
+                extranonce_size: 0,
+                max_past_jobs: 0,
+                no_version_rolling: false,
+            };
+            let mut status = 0;
+            let std = sv2_ffi_client_standard_channel_new(&open, &mut status);
+            assert!(!std.is_null());
+            // Give the standard channel the tip first via a future job + SetNewPrevHash,
+            // then pass the group channel's activated Sv2FfiNewExtendedMiningJob straight in.
+            assert_eq!(
+                sv2_ffi_client_standard_channel_on_new_group_channel_job(std, &future),
+                SV2_FFI_OK
+            );
+            assert_eq!(
+                sv2_ffi_client_standard_channel_on_set_new_prev_hash(std, &snp),
+                SV2_FFI_OK
+            );
+            out_job.job_id = 43;
+            out_job.ntime_start = 1_700_000_005;
+            assert_eq!(
+                sv2_ffi_client_standard_channel_on_new_group_channel_job(std, &out_job),
+                SV2_FFI_OK
+            );
+            let mut std_active = core::mem::zeroed::<Sv2FfiClientStandardJob>();
+            assert_eq!(
+                sv2_ffi_client_standard_channel_active_job(std, &mut std_active),
+                SV2_FFI_OK
+            );
+            assert_eq!(std_active.job_id, 43);
+
+            sv2_ffi_client_standard_channel_free(std);
+            sv2_ffi_client_group_channel_free(grp);
+            sv2_ffi_client_group_channel_free(null_mut());
         }
     }
 }
