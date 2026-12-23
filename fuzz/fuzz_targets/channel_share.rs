@@ -6,6 +6,8 @@
 // accounting must count exactly the shares it accepts.
 #![no_main]
 
+mod prefix;
+
 use libfuzzer_sys::fuzz_target;
 use sv2_ffi::*;
 
@@ -65,7 +67,15 @@ fuzz_target!(|data: &[u8]| {
     let max_target = inp.target();
     let (good_prefix, good_suffix) = coinbase();
     unsafe {
-        let a = sv2_ffi_extranonce_allocator_new([0xaa, 0xbb].as_ptr(), 2, 12, 64);
+        let a = sv2_ffi_extranonce_allocator_new(
+            [0xaa, 0xbb].as_ptr(),
+            2,
+            12,
+            64,
+            0,
+            [7u8; 16].as_ptr(),
+            core::ptr::null_mut(),
+        );
         assert!(!a.is_null());
         let open = Sv2FfiChannelOpen {
             channel_id: 1,
@@ -75,22 +85,30 @@ fuzz_target!(|data: &[u8]| {
             },
             nominal_hash_rate: 1.0e6,
             max_target: max_target.as_ptr(),
-            min_extranonce_size: 8,
+            rollable_extranonce_size: sv2_ffi_extranonce_allocator_rollable_size(a) as u16,
             share_batch_size: 1 + (flags as u32 >> 4),
             expected_shares_per_minute: 6.0,
             max_past_jobs: (flags as u32 >> 1) & 7,
+            pool_tag: Sv2FfiBytes {
+                data: core::ptr::null(),
+                len: 0,
+            },
             no_version_rolling: flags & 0x08 != 0,
         };
         let mut status = 0;
         let (ext, std) = if extended {
             (
-                sv2_ffi_extended_channel_new(a, &open, &mut status),
+                prefix::with(prefix::extended(a, 8), |p| {
+                    sv2_ffi_extended_channel_new(p, &open, &mut status)
+                }),
                 core::ptr::null_mut(),
             )
         } else {
             (
                 core::ptr::null_mut(),
-                sv2_ffi_standard_channel_new(a, &open, &mut status),
+                prefix::with(prefix::standard(a), |p| {
+                    sv2_ffi_standard_channel_new(p, &open, &mut status)
+                }),
             )
         };
         assert_ne!(status, SV2_FFI_ERR_INTERNAL);
@@ -148,11 +166,10 @@ fuzz_target!(|data: &[u8]| {
                         },
                     };
                     let mut id = 0;
-                    let mut root = [0u8; 32];
                     let r = if extended {
                         sv2_ffi_extended_channel_prebuilt_job(ext, &job, &mut id)
                     } else {
-                        sv2_ffi_standard_channel_prebuilt_job(std, &job, &mut id, root.as_mut_ptr())
+                        sv2_ffi_standard_channel_prebuilt_job(std, &job, &mut id)
                     };
                     if r == SV2_FFI_OK {
                         job_ids.push(id);
@@ -204,6 +221,7 @@ fuzz_target!(|data: &[u8]| {
                             cb.as_mut_ptr(),
                             cap,
                             &mut cb_len,
+                            core::ptr::null_mut(),
                         )
                     } else {
                         let share = Sv2FfiSubmitSharesStandard {
@@ -221,6 +239,7 @@ fuzz_target!(|data: &[u8]| {
                             cb.as_mut_ptr(),
                             cap,
                             &mut cb_len,
+                            core::ptr::null_mut(),
                         )
                     };
                     let ok = r == SV2_FFI_SHARE_VALID || r == SV2_FFI_SHARE_BLOCK;

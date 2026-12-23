@@ -5,27 +5,20 @@
 //! active `NewExtendedMiningJob`s.  Share validation and per-channel
 //! accounting live on the member standard or extended channels.
 
-use channels_sv2::client::error::GroupChannelError;
 use channels_sv2::client::group::GroupChannel;
 use mining_sv2::NewExtendedMiningJobOwned;
 
-use crate::channels::client::{lay_out_job, new_extended_job, set_new_prev_hash};
-use crate::channels::{SV2_FFI_ERR_CH_EXTRANONCE_SIZE, SV2_FFI_ERR_CH_JOB_ID};
+use crate::channels::client::{copy_ids, lay_out_job, new_extended_job, set_new_prev_hash};
+use crate::channels::errors::client_group_err as err;
+use crate::channels::SV2_FFI_ERR_CH_JOB_ID;
 use crate::ffi::{guard, obj, obj_mut, output, ret};
 use crate::messages::{Sv2FfiNewExtendedMiningJob, Sv2FfiSetNewPrevHashMining};
-use crate::{SV2_FFI_ERR_INTERNAL, SV2_FFI_ERR_INVALID, SV2_FFI_ERR_OVERFLOW, SV2_FFI_OK};
+use crate::{SV2_FFI_ERR_INTERNAL, SV2_FFI_ERR_OVERFLOW, SV2_FFI_OK};
 
 /// A client-side group mining channel (`channels_sv2::client::group::GroupChannel`).
 /// Opaque to C.
 pub struct Sv2FfiClientGroupChannel {
     inner: GroupChannel,
-}
-
-fn err(e: GroupChannelError) -> i32 {
-    match e {
-        GroupChannelError::JobIdNotFound => SV2_FFI_ERR_CH_JOB_ID,
-        GroupChannelError::FullExtranonceSizeMismatch => SV2_FFI_ERR_CH_EXTRANONCE_SIZE,
-    }
 }
 
 /// Copy a `NewExtendedMiningJobOwned` into `*out`, placing its variable
@@ -57,41 +50,6 @@ fn copy_group_job(
         coinbase_tx_prefix,
         coinbase_tx_suffix,
     };
-    Ok(SV2_FFI_OK)
-}
-
-/// Copy `count` IDs into `out` (capacity `cap` elements), with the count in
-/// `needed` (when given) before the capacity check and nothing written when
-/// `out` is too short (`SV2_FFI_ERR_OVERFLOW`).
-///
-/// # Safety
-/// `out` must point at `cap` writable `u32` values (or be NULL when `cap` is
-/// 0).
-unsafe fn copy_ids<'a>(
-    ids: impl Iterator<Item = &'a u32>,
-    count: usize,
-    out: *mut u32,
-    cap: u32,
-    needed: Option<&mut u32>,
-) -> Result<i32, i32> {
-    if cap > 0 && out.is_null() {
-        return Err(SV2_FFI_ERR_INVALID);
-    }
-    let count_u32 = u32::try_from(count).map_err(|_| SV2_FFI_ERR_OVERFLOW)?;
-    if let Some(n) = needed {
-        *n = count_u32;
-    }
-    if count > cap as usize {
-        return Err(SV2_FFI_ERR_OVERFLOW);
-    }
-    if count > 0 {
-        // SAFETY: `out` is non-null (since `cap >= count > 0`) and the caller
-        // vouches for `cap` writable `u32` elements.
-        let dst = unsafe { core::slice::from_raw_parts_mut(out, count) };
-        for (slot, &id) in dst.iter_mut().zip(ids) {
-            *slot = id;
-        }
-    }
     Ok(SV2_FFI_OK)
 }
 
@@ -139,7 +97,7 @@ pub unsafe extern "C" fn sv2_ffi_client_group_channel_id(ch: *const Sv2FfiClient
 /// standard channel, its extranonce prefix length; for an extended channel,
 /// prefix length plus rollable extranonce size).  The first channel sets
 /// the group's full extranonce size; later channels with a different size
-/// fail with `SV2_FFI_ERR_CH_EXTRANONCE_SIZE`.
+/// fail with `SV2_FFI_ERR_CH_GROUP_EXTRANONCE_SIZE`.
 ///
 /// # Safety
 /// `ch` must be a live group channel.
@@ -196,6 +154,18 @@ pub unsafe extern "C" fn sv2_ffi_client_group_channel_has_channel_id(
     })
 }
 
+/// Whether the group has no channel (true if `ch` is NULL).
+///
+/// # Safety
+/// `ch` must be NULL or a live group channel.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_client_group_channel_is_empty(ch: *const Sv2FfiClientGroupChannel) -> bool {
+    guard(true, || {
+        // SAFETY: forwarded to the caller
+        unsafe { ch.as_ref() }.map_or(true, |ch| ch.inner.is_empty())
+    })
+}
+
 /// Copy the group's member channel IDs (in unspecified order) into `out`
 /// (capacity `cap` elements).
 ///
@@ -238,9 +208,11 @@ pub unsafe extern "C" fn sv2_ffi_client_group_channel_channel_ids(
     })
 }
 
-/// The group's full extranonce size (>= 0), `SV2_FFI_ERR_CH_EXTRANONCE_SIZE`
-/// before any channel has been added, or `SV2_FFI_ERR_INVALID` if `ch` is
-/// NULL.
+/// The group's full extranonce size (>= 0), `SV2_FFI_ERR_STATE`
+/// until the first channel is added or
+/// `sv2_ffi_client_group_channel_set_full_extranonce_size()` is called,
+/// `SV2_FFI_ERR_OVERFLOW` for a size that was set above what this function
+/// can return, or `SV2_FFI_ERR_INVALID` if `ch` is NULL.
 ///
 /// # Safety
 /// `ch` must be a live group channel.
@@ -250,11 +222,32 @@ pub unsafe extern "C" fn sv2_ffi_client_group_channel_full_extranonce_size(ch: *
         ret((|| {
             // SAFETY: forwarded to the caller
             let ch = unsafe { obj(ch)? };
-            let sz = ch
-                .inner
-                .get_full_extranonce_size()
-                .ok_or(SV2_FFI_ERR_CH_EXTRANONCE_SIZE)?;
+            let sz = ch.inner.get_full_extranonce_size().ok_or(crate::SV2_FFI_ERR_STATE)?;
             i32::try_from(sz).map_err(|_| SV2_FFI_ERR_OVERFLOW)
+        })())
+    })
+}
+
+/// Set the group's full extranonce size, after the upstream changed it by
+/// sending the group's channels a SetExtranoncePrefix with a prefix of
+/// another length.  It is the size the group's next jobs are for, and the
+/// one `sv2_ffi_client_group_channel_add_channel_id()` checks a joining
+/// channel against.  The member channels and the jobs already received are
+/// kept; those jobs were sent for the previous size.
+///
+/// # Safety
+/// `ch` must be a live group channel.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_client_group_channel_set_full_extranonce_size(
+    ch: *mut Sv2FfiClientGroupChannel,
+    full_extranonce_size: u32,
+) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let ch = unsafe { obj_mut(ch)? };
+            ch.inner.set_full_extranonce_size(full_extranonce_size as usize);
+            Ok(SV2_FFI_OK)
         })())
     })
 }

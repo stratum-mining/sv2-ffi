@@ -10,25 +10,25 @@
 // file moves bytes between the caller's buffers and the crate's, and keeps
 // the last decoded frame for the record that points into it.
 //
-// As in noise_sv2, a responder makes a fresh static key when it is created
-// and signs a certificate valid from `now` for `cert_validity_secs` at every
-// handshake.  There is nothing to renew.  stratum-mining/stratum#2437 is
-// the upstream request for a responder built from a static key and a
-// pre-issued certificate; this API changes with it.
-
-use core::time::Duration;
+// A responder presents a static key and the certificate the authority
+// issued for it (`sv2_ffi_certificate_sign()`), so the authority secret key
+// does not have to be on the server.  A session never renews a certificate:
+// the caller builds its responders from a new one before the old one runs
+// out.
 
 use codec_sv2::{
     Decrypted, EncodableFrame, Handshake, InitiatorSent, NoiseDecoder, NoiseEncoder, SerializedFrame,
     TransportDecryptState, TransportEncryptState, ENCRYPTED_SV2_FRAME_HEADER_SIZE, SV2_FRAME_PLAINTEXT_CHUNK_SIZE,
 };
 use framing_sv2::SV2_FRAME_HEADER_SIZE;
-use noise_sv2::{Initiator, Responder, AEAD_MAC_LEN};
+use noise_sv2::{Initiator, Responder, SignatureNoiseMessage, AEAD_MAC_LEN};
+use secp256k1::{Keypair, Secp256k1};
 
 use crate::ffi::{guard, input, obj, obj_mut, output, ret};
+use crate::keys::cert_err;
 use crate::messages::{self, Sv2FfiMessage};
 use crate::{
-    SV2_FFI_ACT1_SIZE, SV2_FFI_ACT2_SIZE, SV2_FFI_ERR_CERT, SV2_FFI_ERR_CRYPTO, SV2_FFI_ERR_INTERNAL,
+    SV2_FFI_ACT1_SIZE, SV2_FFI_ACT2_SIZE, SV2_FFI_CERTIFICATE_SIZE, SV2_FFI_ERR_CRYPTO, SV2_FFI_ERR_INTERNAL,
     SV2_FFI_ERR_INVALID, SV2_FFI_ERR_OVERFLOW, SV2_FFI_ERR_STATE, SV2_FFI_NEED_MORE, SV2_FFI_OK,
 };
 
@@ -53,6 +53,9 @@ pub struct Sv2FfiNoise {
     // the frame of the last record sv2_ffi_noise_try_decode() handed out,
     // whose byte fields point into it
     frame: Option<SerializedFrame>,
+    // where the encoder encrypts a frame before it is copied out: kept, so
+    // that it is allocated once for the largest message sent
+    wire: Vec<u8>,
 }
 
 impl Sv2FfiNoise {
@@ -62,6 +65,7 @@ impl Sv2FfiNoise {
             encoder: NoiseEncoder::new(),
             decoder: NoiseDecoder::new(),
             frame: None,
+            wire: Vec::new(),
         })
     }
 
@@ -72,7 +76,7 @@ impl Sv2FfiNoise {
 }
 
 /// A plaintext frame already serialized, handed to the encoder as is.
-struct Raw<'a>(&'a [u8]);
+pub(crate) struct Raw<'a>(pub(crate) &'a [u8]);
 
 impl EncodableFrame for Raw<'_> {
     fn encoded_length(&self) -> usize {
@@ -92,33 +96,71 @@ fn wire_size(frame_len: usize) -> usize {
     ENCRYPTED_SV2_FRAME_HEADER_SIZE + payload + payload.div_ceil(SV2_FRAME_PLAINTEXT_CHUNK_SIZE) * AEAD_MAC_LEN
 }
 
-/// Create a responder from the authority key pair (x-only public key and
-/// secret key, 32 bytes each).  Each handshake signs a certificate valid
-/// from its `now` for `cert_validity_secs`, which noise_sv2 checks with a
-/// few seconds of leeway either side; 0 leaves only that leeway.  Returns
-/// NULL when the keys do not match.  Free with `sv2_ffi_noise_free()`.
+/// Create a responder that presents the static key `static_sk` (32 bytes)
+/// and `certificate` (`SV2_FFI_CERTIFICATE_SIZE` bytes, from
+/// `sv2_ffi_certificate_sign()`).  The certificate is not checked here: an
+/// initiator refuses one that does not verify, and
+/// `sv2_ffi_certificate_verify()` tells ahead of any handshake.  The
+/// certificate is sent as it is, so its validity window is the one its
+/// issuer chose: build responders from a new certificate before this one
+/// runs out, since a session never renews one.  Returns NULL for a NULL
+/// argument or a `static_sk` that is not a valid secret key.  Free with
+/// `sv2_ffi_noise_free()`.
 ///
 /// # Safety
-/// `authority_pk` and `authority_sk` must each point at 32 readable bytes.
+/// `static_sk` must point at 32 readable bytes and `certificate` at
+/// `SV2_FFI_CERTIFICATE_SIZE` readable bytes.
 #[no_mangle]
-pub unsafe extern "C" fn sv2_ffi_noise_responder_new(
-    authority_pk: *const u8,
+pub unsafe extern "C" fn sv2_ffi_noise_responder_new(static_sk: *const u8, certificate: *const u8) -> *mut Sv2FfiNoise {
+    guard(core::ptr::null_mut(), || {
+        // SAFETY: forwarded to the caller
+        let (sk, cert) = match unsafe { (input(static_sk, 32), input(certificate, SV2_FFI_CERTIFICATE_SIZE)) } {
+            (Ok(sk), Ok(cert)) => (sk, cert),
+            _ => return core::ptr::null_mut(),
+        };
+        let Ok(cert) = <[u8; SV2_FFI_CERTIFICATE_SIZE]>::try_from(cert) else {
+            return core::ptr::null_mut();
+        };
+        let Ok(mut s) = Keypair::from_seckey_slice(&Secp256k1::signing_only(), sk) else {
+            return core::ptr::null_mut();
+        };
+        let r = Responder::from_certificate(s, SignatureNoiseMessage::from(cert));
+        // the responder erases its own copy when it goes
+        s.non_secure_erase();
+        Box::into_raw(Sv2FfiNoise::new(Role::Responder(Handshake::responder(r))))
+    })
+}
+
+/// Create a responder that makes its own static key and signs its
+/// certificate here, with the authority secret key (32 bytes), valid from
+/// `now` (unix seconds) for `cert_validity_secs`.  For development and
+/// testing: a server that calls this holds the secret key of the authority
+/// every miner pins, which cannot be revoked, and its static key cannot be
+/// certified ahead of time.  A server outside those holds a static key and
+/// a certificate issued elsewhere: `sv2_ffi_noise_responder_new()`.
+/// Returns NULL for a NULL `authority_sk` or one that is not a valid secret
+/// key.  Free with `sv2_ffi_noise_free()`.
+///
+/// # Safety
+/// `authority_sk` must point at 32 readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_noise_responder_new_with_authority(
     authority_sk: *const u8,
     cert_validity_secs: u32,
+    now: u32,
 ) -> *mut Sv2FfiNoise {
     guard(core::ptr::null_mut(), || {
         // SAFETY: forwarded to the caller
-        let (pk, sk) = match unsafe { (input(authority_pk, 32), input(authority_sk, 32)) } {
-            (Ok(pk), Ok(sk)) => (pk, sk),
-            _ => return core::ptr::null_mut(),
-        };
-        let (Ok(pk), Ok(sk)) = (<&[u8; 32]>::try_from(pk), <&[u8; 32]>::try_from(sk)) else {
+        let Ok(sk) = (unsafe { input(authority_sk, 32) }) else {
             return core::ptr::null_mut();
         };
-        match Responder::from_authority_kp(pk, sk, Duration::from_secs(cert_validity_secs as u64)) {
-            Ok(r) => Box::into_raw(Sv2FfiNoise::new(Role::Responder(Handshake::responder(r)))),
-            Err(_) => core::ptr::null_mut(),
-        }
+        let Ok(mut authority) = Keypair::from_seckey_slice(&Secp256k1::signing_only(), sk) else {
+            return core::ptr::null_mut();
+        };
+        let r = Responder::new_with_now_rng(authority, cert_validity_secs, now, &mut rand::thread_rng());
+        // the responder erased the copy it was given
+        authority.non_secure_erase();
+        Box::into_raw(Sv2FfiNoise::new(Role::Responder(Handshake::responder(r))))
     })
 }
 
@@ -194,19 +236,14 @@ pub unsafe extern "C" fn sv2_ffi_noise_initiator_step0(n: *mut Sv2FfiNoise, out:
 }
 
 /// Responder: consume act 1 (64 bytes) and write act 2 (234 bytes) to
-/// send.  The certificate inside is valid from `now` (unix seconds).  On
-/// success the session is in transport mode.
+/// send, the session's certificate inside.  On success the session is in
+/// transport mode.
 ///
 /// # Safety
 /// `n` must be a live session, `act1` must point at 64 readable bytes and
 /// `act2_out` at 234 writable bytes.
 #[no_mangle]
-pub unsafe extern "C" fn sv2_ffi_noise_responder_step1(
-    n: *mut Sv2FfiNoise,
-    act1: *const u8,
-    now: u32,
-    act2_out: *mut u8,
-) -> i32 {
+pub unsafe extern "C" fn sv2_ffi_noise_responder_step1(n: *mut Sv2FfiNoise, act1: *const u8, act2_out: *mut u8) -> i32 {
     guard(SV2_FFI_ERR_INTERNAL, || {
         ret((|| {
             // SAFETY: forwarded to the caller
@@ -220,7 +257,7 @@ pub unsafe extern "C" fn sv2_ffi_noise_responder_step1(
             let mut theirs = [0u8; SV2_FFI_ACT1_SIZE];
             theirs.copy_from_slice(act1);
             match core::mem::replace(&mut n.role, Role::Dead) {
-                Role::Responder(h) => match h.step_1_with_now_rng(theirs, now, &mut rand::thread_rng()) {
+                Role::Responder(h) => match h.step_1(theirs) {
                     Ok((act2, transport)) => {
                         out.copy_from_slice(act2.payload());
                         let (encrypt, decrypt) = transport.split();
@@ -241,15 +278,65 @@ pub unsafe extern "C" fn sv2_ffi_noise_responder_step1(
     })
 }
 
-/// Initiator: consume act 2 (234 bytes).  `now` (unix seconds) is checked
-/// against the certificate's validity.  `SV2_FFI_ERR_CERT` means the
-/// responder could not be authenticated with the pinned authority key at
-/// `now`.
+/// The certificate a responder presented to
+/// `sv2_ffi_noise_initiator_step2()`.  The validity window is given twice:
+/// inside `certificate`, the form `sv2_ffi_certificate_verify()` takes, and
+/// read out of it, so that a caller does not have to know the layout.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Sv2FfiCertificate {
+    /// The certificate as the responder sent it
+    pub certificate: [u8; SV2_FFI_CERTIFICATE_SIZE],
+    /// Its version
+    pub version: u16,
+    /// Start of its validity (unix seconds)
+    pub valid_from: u32,
+    /// End of its validity (unix seconds)
+    pub not_valid_after: u32,
+    /// The responder's static public key (x-only), which the signature
+    /// covers; all zero for a certificate that was refused
+    pub static_pk: [u8; 32],
+    /// The authority public key (x-only) the signature was verified with,
+    /// the one the initiator was created with; all zero for a certificate
+    /// that was refused
+    pub authority_pk: [u8; 32],
+}
+
+impl Sv2FfiCertificate {
+    fn new(m: SignatureNoiseMessage, static_pk: [u8; 32], authority_pk: [u8; 32]) -> Self {
+        Self {
+            certificate: m.into(),
+            version: m.version,
+            valid_from: m.valid_from,
+            not_valid_after: m.not_valid_after,
+            static_pk,
+            authority_pk,
+        }
+    }
+}
+
+/// Initiator: consume act 2 (234 bytes).  The responder's certificate is
+/// verified with the pinned authority key at `now` (unix seconds), as
+/// `sv2_ffi_certificate_verify()` does and with its codes: one of the
+/// `SV2_FFI_ERR_CERT*` means the responder was not authenticated, and why.
+/// On success the session is in transport mode, and `*certificate_out`
+/// (when not NULL) is the certificate that was accepted, to log or to tell
+/// when it runs out.  With one of the `SV2_FFI_ERR_CERT*` it is the
+/// certificate that was refused, without the keys: with `SV2_FFI_ERR_CERT`
+/// or `SV2_FFI_ERR_CERT_VERSION` nothing vouches for it, and with the other
+/// three the authority signed the window it has.  Any other return leaves
+/// it as it was.
 ///
 /// # Safety
-/// `n` must be a live session and `act2` must point at 234 readable bytes.
+/// `n` must be a live session, `act2` must point at 234 readable bytes and
+/// `certificate_out` must be NULL or writable.
 #[no_mangle]
-pub unsafe extern "C" fn sv2_ffi_noise_initiator_step2(n: *mut Sv2FfiNoise, act2: *const u8, now: u32) -> i32 {
+pub unsafe extern "C" fn sv2_ffi_noise_initiator_step2(
+    n: *mut Sv2FfiNoise,
+    act2: *const u8,
+    now: u32,
+    certificate_out: *mut Sv2FfiCertificate,
+) -> i32 {
     guard(SV2_FFI_ERR_INTERNAL, || {
         ret((|| {
             // SAFETY: forwarded to the caller
@@ -258,16 +345,31 @@ pub unsafe extern "C" fn sv2_ffi_noise_initiator_step2(n: *mut Sv2FfiNoise, act2
             msg.copy_from_slice(act2);
             match core::mem::replace(&mut n.role, Role::Dead) {
                 Role::InitiatorSent(h) => match h.step_2_with_now(msg, now) {
-                    Ok(transport) => {
+                    Ok((transport, certificate)) => {
                         let (encrypt, decrypt) = transport.split();
                         n.role = Role::Transport {
                             encrypt,
                             decrypt: Some(decrypt),
                         };
+                        // SAFETY: forwarded to the caller
+                        if let Some(out) = unsafe { certificate_out.as_mut() } {
+                            *out = Sv2FfiCertificate::new(
+                                certificate.signature_noise_message,
+                                certificate.server_static_pubkey.serialize(),
+                                certificate.authority_pubkey.serialize(),
+                            );
+                        }
                         Ok(SV2_FFI_OK)
                     }
-                    Err(codec_sv2::Error::NoiseSv2Error(noise_sv2::Error::InvalidCertificate(_))) => {
-                        Err(SV2_FFI_ERR_CERT)
+                    Err(codec_sv2::Error::NoiseSv2Error(noise_sv2::Error::InvalidCertificate {
+                        signature_noise_message,
+                        reason,
+                    })) => {
+                        // SAFETY: forwarded to the caller
+                        if let Some(out) = unsafe { certificate_out.as_mut() } {
+                            *out = Sv2FfiCertificate::new(signature_noise_message, [0; 32], [0; 32]);
+                        }
+                        Err(cert_err(reason))
                     }
                     Err(codec_sv2::Error::NoiseSv2Error(noise_sv2::Error::Aead(_)))
                     | Err(codec_sv2::Error::AeadError(_)) => Err(SV2_FFI_ERR_CRYPTO),
@@ -302,9 +404,10 @@ pub unsafe extern "C" fn sv2_ffi_noise_is_transport(n: *const Sv2FfiNoise) -> bo
 }
 
 /// The number of bytes `sv2_ffi_noise_encode()` writes for `m`, or
-/// `SV2_FFI_ERR_INVALID` for a record it refuses.  The record is
-/// serialized to tell, so a caller whose buffer is large enough for any
-/// message it sends can skip this and handle `SV2_FFI_ERR_OVERFLOW`.
+/// `SV2_FFI_ERR_INVALID` for a record it refuses, for the reasons given
+/// there.  The record is serialized to tell, so a caller whose buffer is
+/// large enough for any message it sends can skip this and handle
+/// `SV2_FFI_ERR_OVERFLOW`.
 ///
 /// # Safety
 /// `m` must point at a record whose byte fields are readable.
@@ -320,13 +423,18 @@ pub unsafe extern "C" fn sv2_ffi_noise_encoded_size(m: *const Sv2FfiMessage) -> 
 }
 
 /// Encode the message in `m` and encrypt it into `out`, ready to send: the
-/// message type and the channel_msg bit of its frame are the ones mining_sv2
-/// or common_messages_sv2 assigns, and the payload goes in chunks of at most
+/// message type and the channel_msg bit of its frame are the ones its
+/// subprotocol crate assigns, and the payload goes in chunks of at most
 /// 65519 bytes, each with its own tag.  Returns the bytes written,
 /// `SV2_FFI_ERR_OVERFLOW` when `cap` is below `sv2_ffi_noise_encoded_size()`,
 /// or `SV2_FFI_ERR_INVALID` for a field out of range (a `nominal_hash_rate`
-/// that is negative or not finite among them) or a `msg_type` this API has
-/// no record for.  None of these touch the session; a failure of the
+/// that is negative or not finite, or a string field with a byte that is
+/// not printable ASCII, 0x20 to 0x7E, among them) or a `msg_type` this API
+/// has no record for.  The string fields are `endpoint_host`, `vendor`,
+/// `hardware_version`, `firmware`, `device_id`, `new_host`,
+/// `user_identity`, `user_identifier`, `reason_code` and every
+/// `error_code`; the other byte
+/// fields take any byte.  None of these touch the session; a failure of the
 /// encryption itself ends it.  Byte fields of `m` are read only during the
 /// call.
 ///
@@ -353,16 +461,13 @@ pub unsafe extern "C" fn sv2_ffi_noise_encode(
             if total > out.len() {
                 return Err(SV2_FFI_ERR_OVERFLOW);
             }
-            match n.encoder.encode_transport(Raw(&plain), encrypt) {
-                Ok(wire) => {
-                    let wire: &[u8] = wire.as_ref();
-                    if wire.len() != total {
-                        return Err(n.kill(SV2_FFI_ERR_CRYPTO));
-                    }
-                    out[..total].copy_from_slice(wire);
+            n.wire.clear();
+            match n.encoder.encode_transport_into(Raw(&plain), encrypt, &mut n.wire) {
+                Ok(()) if n.wire.len() == total => {
+                    out[..total].copy_from_slice(&n.wire);
                     Ok(total as i32)
                 }
-                Err(_) => Err(n.kill(SV2_FFI_ERR_CRYPTO)),
+                _ => Err(n.kill(SV2_FFI_ERR_CRYPTO)),
             }
         })())
     })
@@ -378,13 +483,19 @@ pub unsafe extern "C" fn sv2_ffi_noise_encode(
 ///   or its `sv2_ffi_noise_free()`.
 /// - `SV2_FFI_NEED_MORE`: all `in_len` bytes were used (the decoder keeps
 ///   them) and the caller should wait for more.
-/// - `SV2_FFI_ERR_UNSUPPORTED`, `SV2_FFI_ERR_INVALID` or
-///   `SV2_FFI_ERR_TRUNCATED` with `sv2_ffi_noise_is_transport()` still
-///   true: a whole frame arrived, its last byte within the `*consumed` used,
-///   but holds no message this API returns: one it has no record for (an
-///   unknown type, an extension's messages, job declaration, template
-///   distribution), which the caller may ignore, or one that does not
-///   decode.  The session goes on with the next frame.
+/// - `SV2_FFI_ERR_UNSUPPORTED`, `SV2_FFI_ERR_UNKNOWN_EXTENSION`,
+///   `SV2_FFI_ERR_INVALID` or `SV2_FFI_ERR_TRUNCATED` with
+///   `sv2_ffi_noise_is_transport()` still true: a whole frame arrived, its
+///   last byte within the `*consumed` used, but holds no message this API
+///   returns.  `SV2_FFI_ERR_UNSUPPORTED` is one it has no record for (an
+///   unknown type, the messages of an extension the crates know), which
+///   the caller may ignore.
+///   `SV2_FFI_ERR_UNKNOWN_EXTENSION` is a frame of an extension the crates
+///   do not know, which a device ignores and a proxy forwards when its
+///   channel_msg bit is set.  The others are a frame that does not decode:
+///   a string field with a byte that is not printable ASCII, or a
+///   channel_msg bit that is not the one of the message type, are
+///   `SV2_FFI_ERR_INVALID`.  The session goes on with the next frame.
 /// - `SV2_FFI_ERR_INVALID` for a NULL `n` or `out`, or a NULL `input_buf`
 ///   with `in_len` above 0, and `SV2_FFI_ERR_STATE` before the handshake is
 ///   done: nothing was used (`*consumed` is 0) and the session is as it was.
@@ -463,29 +574,71 @@ pub unsafe extern "C" fn sv2_ffi_noise_try_decode(
     })
 }
 
+/// How many bytes the session's decoder is missing from the encrypted
+/// header or chunk it is receiving, at most one chunk: what to read from
+/// the socket before the next `sv2_ffi_noise_try_decode()` for a read that
+/// takes no byte of the frame after.  It changes with every decode.
+/// `SV2_FFI_ERR_STATE` before the handshake is done or once the session is
+/// over.
+///
+/// # Safety
+/// `n` must be a live session.
+#[no_mangle]
+pub unsafe extern "C" fn sv2_ffi_noise_read_len(n: *const Sv2FfiNoise) -> i32 {
+    guard(SV2_FFI_ERR_INTERNAL, || {
+        ret((|| {
+            // SAFETY: forwarded to the caller
+            let n = unsafe { obj(n)? };
+            let Role::Transport { .. } = &n.role else {
+                return Err(SV2_FFI_ERR_STATE);
+            };
+            i32::try_from(n.decoder.read_len()).map_err(|_| SV2_FFI_ERR_OVERFLOW)
+        })())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::messages::*;
-    use crate::{sv2_ffi_authority_keypair_generate, Sv2FfiBytes, SV2_FFI_ERR_TRUNCATED, SV2_FFI_ERR_UNSUPPORTED};
+    use crate::{
+        sv2_ffi_authority_keypair_generate, sv2_ffi_certificate_sign, Sv2FfiBytes, SV2_FFI_ERR_TRUNCATED,
+        SV2_FFI_ERR_UNKNOWN_EXTENSION, SV2_FFI_ERR_UNSUPPORTED,
+    };
 
     fn pair() -> (*mut Sv2FfiNoise, *mut Sv2FfiNoise) {
         let (mut sk, mut pk) = ([0u8; 32], [0u8; 32]);
+        let (mut static_sk, mut static_pk) = ([0u8; 32], [0u8; 32]);
+        let mut cert = [0u8; SV2_FFI_CERTIFICATE_SIZE];
         unsafe {
             assert_eq!(
                 sv2_ffi_authority_keypair_generate(sk.as_mut_ptr(), pk.as_mut_ptr()),
                 SV2_FFI_OK
             );
-            let r = sv2_ffi_noise_responder_new(pk.as_ptr(), sk.as_ptr(), 3600);
+            assert_eq!(
+                sv2_ffi_authority_keypair_generate(static_sk.as_mut_ptr(), static_pk.as_mut_ptr()),
+                SV2_FFI_OK
+            );
+            assert_eq!(
+                sv2_ffi_certificate_sign(
+                    sk.as_ptr(),
+                    static_pk.as_ptr(),
+                    1_760_000_000,
+                    1_760_003_600,
+                    cert.as_mut_ptr()
+                ),
+                SV2_FFI_OK
+            );
+            let r = sv2_ffi_noise_responder_new(static_sk.as_ptr(), cert.as_ptr());
             let i = sv2_ffi_noise_initiator_new(pk.as_ptr());
             let (mut act1, mut act2) = ([0u8; SV2_FFI_ACT1_SIZE], [0u8; SV2_FFI_ACT2_SIZE]);
             assert_eq!(sv2_ffi_noise_initiator_step0(i, act1.as_mut_ptr()), SV2_FFI_OK);
             assert_eq!(
-                sv2_ffi_noise_responder_step1(r, act1.as_ptr(), 1_760_000_000, act2.as_mut_ptr()),
+                sv2_ffi_noise_responder_step1(r, act1.as_ptr(), act2.as_mut_ptr()),
                 SV2_FFI_OK
             );
             assert_eq!(
-                sv2_ffi_noise_initiator_step2(i, act2.as_ptr(), 1_760_000_000),
+                sv2_ffi_noise_initiator_step2(i, act2.as_ptr(), 1_760_000_000, core::ptr::null_mut()),
                 SV2_FFI_OK
             );
             assert!(sv2_ffi_noise_is_transport(r) && sv2_ffi_noise_is_transport(i));
@@ -615,10 +768,33 @@ mod tests {
     fn an_undecodable_frame_does_not_end_the_session() {
         let (i, r) = pair();
         let mut back = empty();
-        // an unknown message type, and a SetTarget cut short
+        let open = Sv2FfiMessage {
+            msg_type: SV2_FFI_MSG_OPEN_STANDARD_MINING_CHANNEL,
+            u: Sv2FfiMessageUnion {
+                open_standard_mining_channel: Sv2FfiOpenStandardMiningChannel {
+                    request_id: 1,
+                    user_identity: Sv2FfiBytes::from_slice(b"worker"),
+                    nominal_hash_rate: 1.0e12,
+                    max_target: [0xff; 32],
+                },
+            },
+        };
+        let plain = unsafe { messages::frame(&open) }.unwrap();
+        // a string with a byte that is not printable ASCII
+        let mut not_ascii = plain.to_vec();
+        let at = not_ascii.windows(6).position(|w| w == b"worker").unwrap();
+        not_ascii[at] = 0x7f;
+        // the channel_msg bit set on a message that is not a channel's
+        let mut wrong_bit = plain.to_vec();
+        wrong_bit[1] |= 0x80;
+        // with an unknown message type, an unknown extension and a SetTarget
+        // cut short
         for (frame, code) in [
             (vec![0, 0, 0x7f, 1, 0, 0, 9], SV2_FFI_ERR_UNSUPPORTED),
+            (vec![5, 0, 0, 1, 0, 0, 9], SV2_FFI_ERR_UNKNOWN_EXTENSION),
             (vec![0, 0x80, 0x21, 4, 0, 0, 1, 0, 0, 0], SV2_FFI_ERR_TRUNCATED),
+            (not_ascii, SV2_FFI_ERR_INVALID),
+            (wrong_bit, SV2_FFI_ERR_INVALID),
         ] {
             let wire = send_raw(i, &frame);
             assert_eq!(receive(r, &wire, 3, &mut back), (code, wire.len()));

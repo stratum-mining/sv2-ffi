@@ -10,21 +10,19 @@ use channels_sv2::chain_tip::ChainTip;
 use channels_sv2::client::share_accounting::{
     ShareAccounting, ShareValidationError, ShareValidationResult, UNKNOWN_ERROR_CODE,
 };
-use channels_sv2::extranonce_manager::ExtranoncePrefix;
 use mining_sv2::{
     NewExtendedMiningJobOwned, NewMiningJobOwned, SetNewPrevHashOwned,
     ERROR_CODE_SUBMIT_SHARES_INVALID_NON_ROLLABLE_VERSION_BIT,
 };
 
 use crate::channels::{
-    SV2_FFI_ERR_CH_EXTRANONCE_SIZE, SV2_FFI_ERR_SHARE_DUPLICATE, SV2_FFI_ERR_SHARE_EXTRANONCE_SIZE,
-    SV2_FFI_ERR_SHARE_INVALID, SV2_FFI_ERR_SHARE_JOB_ID, SV2_FFI_ERR_SHARE_NO_CHAIN_TIP, SV2_FFI_ERR_SHARE_STALE,
-    SV2_FFI_ERR_SHARE_TARGET, SV2_FFI_ERR_SHARE_VERSION, SV2_FFI_ERR_SHARE_VERSION_BIT, SV2_FFI_SHARE_BLOCK,
-    SV2_FFI_SHARE_VALID,
+    SV2_FFI_ERR_SHARE_DUPLICATE, SV2_FFI_ERR_SHARE_EXTRANONCE_SIZE, SV2_FFI_ERR_SHARE_INVALID,
+    SV2_FFI_ERR_SHARE_JOB_ID, SV2_FFI_ERR_SHARE_NO_CHAIN_TIP, SV2_FFI_ERR_SHARE_STALE, SV2_FFI_ERR_SHARE_TARGET,
+    SV2_FFI_ERR_SHARE_VERSION, SV2_FFI_ERR_SHARE_VERSION_BIT, SV2_FFI_SHARE_BLOCK, SV2_FFI_SHARE_VALID,
 };
 use crate::ffi::{input, obj, Sv2FfiBytes};
 use crate::messages::{Sv2FfiNewExtendedMiningJob, Sv2FfiNewMiningJob, Sv2FfiSetNewPrevHashMining};
-use crate::{SV2_FFI_ERR_INVALID, SV2_FFI_ERR_OVERFLOW};
+use crate::{SV2_FFI_ERR_INVALID, SV2_FFI_ERR_OVERFLOW, SV2_FFI_OK};
 
 mod extended;
 mod group;
@@ -42,15 +40,14 @@ pub use standard::*;
 pub struct Sv2FfiClientChannelOpen {
     /// `channel_id` assigned by Open{Extended,Standard}MiningChannel.Success
     pub channel_id: u32,
-    /// `user_identity` sent in Open{Extended,Standard}MiningChannel; UTF-8
+    /// `user_identity` sent in Open{Extended,Standard}MiningChannel; UTF-8,
+    /// and the message only encodes printable ASCII
     pub user_identity: Sv2FfiBytes,
     /// `nominal_hash_rate` sent in Open{Extended,Standard}MiningChannel
     pub nominal_hash_rate: f32,
     /// `target` from Open{Extended,Standard}MiningChannel.Success: 32 bytes
     /// as on the wire
     pub target: *const u8,
-    /// `extranonce_prefix` from Open{Extended,Standard}MiningChannel.Success
-    pub extranonce_prefix: Sv2FfiBytes,
     /// Extended channels: `extranonce_size` (rollable bytes) from
     /// OpenExtendedMiningChannel.Success.  Ignored by
     /// `sv2_ffi_client_standard_channel_new()`.
@@ -102,15 +99,20 @@ pub struct Sv2FfiClientShareAccounting {
     pub blocks_found: u32,
 }
 
-/// The active job of a client extended channel.  Every `Sv2FfiBytes` field
-/// points into the caller buffer passed to
-/// `sv2_ffi_client_extended_channel_active_job()` and is never NULL even
+/// A job of a client extended channel.  Every `Sv2FfiBytes` field points
+/// into the caller buffer passed to the function that filled the record,
+/// such as `sv2_ffi_client_extended_channel_active_job()`, and is never NULL even
 /// when `len` is 0, so the record is valid for as long as the caller keeps
 /// that buffer unchanged.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Sv2FfiClientExtendedJob {
+    /// The channel id the job's message carries: the group's for a job
+    /// that came through a group
+    pub channel_id: u32,
     pub job_id: u32,
+    /// False for a future job, which has no `ntime_start` yet
+    pub has_ntime_start: bool,
     pub ntime_start: u32,
     pub version: u32,
     pub version_rolling_allowed: bool,
@@ -127,12 +129,16 @@ pub struct Sv2FfiClientExtendedJob {
     pub target: [u8; 32],
 }
 
-/// The active job of a client standard channel.  Plain value data with no
-/// borrowed pointers.
+/// A job of a client standard channel.  Plain value data with no borrowed
+/// pointers.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Sv2FfiClientStandardJob {
+    /// The channel id the job's message carries
+    pub channel_id: u32,
     pub job_id: u32,
+    /// False for a future job, which has no `ntime_start` yet
+    pub has_ntime_start: bool,
     pub ntime_start: u32,
     pub version: u32,
     pub merkle_root: [u8; 32],
@@ -143,26 +149,6 @@ pub struct Sv2FfiClientStandardJob {
     pub extranonce_prefix_len: u8,
     /// Share target for this job: 32 bytes as on the wire
     pub target: [u8; 32],
-}
-
-/// Build a wire `ExtranoncePrefix` from raw bytes.
-///
-/// # Safety
-/// `p` must be NULL (when `len` is 0) or point at `len` readable bytes.
-pub(crate) unsafe fn wire_prefix(p: *const u8, len: u32) -> Result<ExtranoncePrefix, i32> {
-    // SAFETY: forwarded to the caller
-    let raw = unsafe { input(p, len as usize)? };
-    ExtranoncePrefix::from_wire(raw.to_vec()).map_err(|_| SV2_FFI_ERR_CH_EXTRANONCE_SIZE)
-}
-
-/// Build a wire `ExtranoncePrefix` from a `Sv2FfiBytes` field.
-///
-/// # Safety
-/// `b` must describe readable memory.
-pub(crate) unsafe fn wire_prefix_bytes(b: &Sv2FfiBytes) -> Result<ExtranoncePrefix, i32> {
-    // SAFETY: forwarded to the caller
-    let raw = unsafe { b.as_slice()? };
-    ExtranoncePrefix::from_wire(raw.to_vec()).map_err(|_| SV2_FFI_ERR_CH_EXTRANONCE_SIZE)
 }
 
 /// Lay a job's variable length fields out back to back in the caller buffer
@@ -343,4 +329,39 @@ pub(crate) unsafe fn error_code_str<'a>(p: *const u8, len: u32) -> Result<&'a st
     // SAFETY: forwarded to the caller
     let b = unsafe { input(p, len as usize)? };
     Ok(core::str::from_utf8(b).unwrap_or(UNKNOWN_ERROR_CODE))
+}
+
+/// Copy `count` IDs into `out` (capacity `cap` elements), with the count in
+/// `needed` (when given) before the capacity check and nothing written when
+/// `out` is too short (`SV2_FFI_ERR_OVERFLOW`).
+///
+/// # Safety
+/// `out` must point at `cap` writable `u32` values (or be NULL when `cap` is
+/// 0).
+pub(crate) unsafe fn copy_ids<'a>(
+    ids: impl Iterator<Item = &'a u32>,
+    count: usize,
+    out: *mut u32,
+    cap: u32,
+    needed: Option<&mut u32>,
+) -> Result<i32, i32> {
+    if cap > 0 && out.is_null() {
+        return Err(SV2_FFI_ERR_INVALID);
+    }
+    let count_u32 = u32::try_from(count).map_err(|_| SV2_FFI_ERR_OVERFLOW)?;
+    if let Some(n) = needed {
+        *n = count_u32;
+    }
+    if count > cap as usize {
+        return Err(SV2_FFI_ERR_OVERFLOW);
+    }
+    if count > 0 {
+        // SAFETY: `out` is non-null (since `cap >= count > 0`) and the caller
+        // vouches for `cap` writable `u32` elements.
+        let dst = unsafe { core::slice::from_raw_parts_mut(out, count) };
+        for (slot, &id) in dst.iter_mut().zip(ids) {
+            *slot = id;
+        }
+    }
+    Ok(SV2_FFI_OK)
 }

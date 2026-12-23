@@ -6,9 +6,10 @@ use core::slice;
 use crate::{SV2_FFI_ERR_INVALID, SV2_FFI_ERR_TRUNCATED};
 
 /// A borrowed byte range.  Encoders read from it, and take a NULL `data`
-/// when `len` is 0.  In a decoded record it points into the frame its Noise
-/// session keeps until the session's next `sv2_ffi_noise_try_decode()` or
-/// its free, never into the caller's input, and `data` is never NULL.
+/// when `len` is 0.  In a decoded record it points into the frame the
+/// session it was decoded on keeps (a Noise session or an unencrypted one)
+/// until that session's next `_try_decode()` or its free, never into the
+/// caller's input, and `data` is never NULL.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Sv2FfiBytes {
@@ -51,6 +52,18 @@ impl Sv2FfiBytes {
 /// The panic message still goes to stderr through the default hook.
 pub(crate) fn guard<T>(on_panic: T, body: impl FnOnce() -> T) -> T {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).unwrap_or(on_panic)
+}
+
+/// Before a constructor runs: `*status` says the call did not return, which
+/// is what the caller reads when a panic was caught and NULL came back.
+///
+/// # Safety
+/// `status` must be NULL or writable.
+pub(crate) unsafe fn status_unset(status: *mut i32) {
+    if !status.is_null() {
+        // SAFETY: non-null, and writable as the caller vouches
+        unsafe { status.write(crate::SV2_FFI_ERR_INTERNAL) };
+    }
 }
 
 /// Run a body that reports failure as an error code and fold the result
